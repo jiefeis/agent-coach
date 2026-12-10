@@ -934,7 +934,12 @@ function mapEvidence(plan, data, permission, round, expected, sample) {
   const files = fsset.rows();
   if (files.find(f => f[0] === sampleFiles[0])[2] === files.find(f => f[0] === sampleFiles[2])[2])
     throw new Error('好坏样本是同一份内容');
-  const productText = mapText(root, product), stoppedText = mapText(root, stopped);
+  const binaryProductErr = () => new Error(`主产物 ${product} 为二进制文件，无法直接校验实测摘值；请在「放到哪」并列一份文本/HTML 核对摘要，并将「实跑取样」第 2 项指向该摘要文件`);
+  if (BINARY_EXT.test(product)) throw binaryProductErr();
+  let productText;
+  try { productText = mapText(root, product); }
+  catch (e) { if (e.message === `${product} 不是 UTF-8`) throw binaryProductErr(); throw e; }
+  const stoppedText = mapText(root, stopped);
   if (!containsFullValue(productText, value) || !stoppedText?.includes(why)) throw new Error('实测摘值或拦截原因在实物中找不到');
   const actual = primaryBatch(root,outputs,sample,input.names);
   if (groups.baseline && actual.size>1) throw new Error('多个当批参数不能绑定同一固定基线');
@@ -1200,11 +1205,11 @@ const MAP_MARK = [
 ];
 function bgSafeSteps(steps) {
   const set = new Set();
-  if (!steps.length || steps[0].short !== '认出输入') return set;
+  if (!steps.length || steps[0].short !== '认出输入' || steps[0].who !== 'AI照规矩' || steps[0].judge !== '—') return set;
   set.add(0);
   for (let i = 1; i < steps.length; i++) {
     const s = steps[i];
-    if (s.who !== 'AI照规矩' || s.judge !== '—' || !/(?:认出|清洗|洗|预处理|校验输入)/.test(s.short)) break;
+    if (s.who !== 'AI照规矩' || s.judge !== '—' || !/^(?:认出输入|清洗数据|清洗(?!后|并|汇总)|预处理|校验输入)/.test(s.short)) break;
     set.add(i);
   }
   return set;
@@ -1573,7 +1578,7 @@ main.addEventListener('click',event => {
  else if (target.dataset.mode) showMode(target.dataset.mode);
  else if (target.dataset.copy) copy(target.dataset.copy);
  else if (target.dataset.editCopy) {
-   const card = cards[current-1], input = card.querySelector('.edit-input');
+   const card = target.closest('.card') || cards[current-1], input = card.querySelector('.edit-input');
    const detail = input && input.value.trim() ? input.value.trim() : '<写明要怎么改>';
    copy('我要改第 ' + target.dataset.editCopy + ' 步「' + (target.dataset.stepShort || '') + '」：' + detail + '。请先用大白话和我对齐改动范围，再同步更新运行表、活地图和对应任务单。');
  }
@@ -2168,8 +2173,8 @@ function checkFastBatch({ N, rows, doc, indexText }, version, date) {
       return no(`快跑在票 ${id} 前截断：前序票缺本批次运行授权或仅定稿`);
     }
   }
-  const how = below(doc, doc.step).filter(l => l.startsWith('怎么做：'));
-  const script = how.length === 1 && /^怎么做：写程序（(scripts\\\d{2}_[^\\/:*?"<>|]+\.js)）\s*$/.exec(how[0]);
+  const how = uniqueField(indexedLines(doc, doc.step, true), '怎么做');
+  const script = how && /^写程序（(scripts\\\d{2}_[^\\/:*?"<>|]+\.js)）\s*$/.exec(how);
   if (!script || !script[1].startsWith('scripts\\' + pad(N) + '_')) return no('快跑票的“怎么做”须只列本票的独立脚本：写程序（scripts\\NN_短名.js）');
   const abs = path.join(PROJ, script[1]);
   if (!inside(PROJ, real(abs)) || !fs.lstatSync(abs, { throwIfNoEntry: false })?.isFile()) no('快跑票的独立脚本缺失或不是项目内普通文件');
@@ -3277,7 +3282,7 @@ function ticketContract() {
   const hasBad = hasBadInput(groups, NN);
   if (N === 1 && !hasBad) no('票 01 缺少坏输入结果的内容断言');
   let batchInputs = null, stepCheck = null;
-  if (row && ['AI照规矩', 'AI看情况'].includes(row[1]) && doc.step) {
+  if (row && rows[N - 1] === row && ['AI照规矩', 'AI看情况'].includes(row[1]) && doc.step) {
     batchInputs = ticketBatchInputs({ N, lines, rows, doc });
     stepCheck = checkTicketStep(PROJ, doc, row, batchInputs.steps[N - 1], N - 1, batchInputs.bindings, batchInputs.steps, batchInputs.ids);
     stepCheck.ioProblems.forEach(no);
@@ -3752,9 +3757,11 @@ function batchPairs(line, names, marker = false) {
 }
 
 const BINARY_EXT = /\.(?:xlsx?|xlsm|pptx?|docx?|pdf|png|jpe?g|gif|webp|zip)$/i;
-const isBinaryHead = (b) => b.length >= 4 && (
+const isBinaryHead = (b) => (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) || (b.length >= 4 && (
   (b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04) ||
-  (b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46));
+  (b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) ||
+  (b[0] === 0xd0 && b[1] === 0xcf && b[2] === 0x11 && b[3] === 0xe0) ||
+  (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47)));
 
 function primaryBatch(root, outputs, sample, names, allowMissing = false) {
   const candidates = outputs.map((out) => {
@@ -3770,7 +3777,7 @@ function primaryBatch(root, outputs, sample, names, allowMissing = false) {
       if (BINARY_EXT.test(main) || isBinaryHead(buffer.subarray(0, read))) return { binary: true };
       let prefix;
       try { prefix = new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, Math.min(read, MAX_TEXT)), { stream: over }); }
-      catch (error) { if (allowMissing && !/\.html?$/i.test(main)) return { map: new Map() }; throw error; }
+      catch (error) { if (!/\.html?$/i.test(main)) return { binary: true }; throw error; }
       const firstLine = prefix.split(/\r?\n/, 1)[0];
       const old = (!over || prefix.includes('\n')) ? batchPairs(firstLine, names) : new Map();
       if (!/\.html?$/i.test(main)) return { map: old };
@@ -3789,8 +3796,8 @@ function primaryBatch(root, outputs, sample, names, allowMissing = false) {
     break;
   }
   if (!result && sawBinary) {
-    if (!names.size) return new Map();
-    throw new Error('主产物为二进制文件，无法直接核对本批参数（' + [...names.keys()].join('、') + '）；请将“放到哪”改为产物目录或并列一份文本/HTML 核对摘要文件标明本批参数');
+    if (!names.size || allowMissing) return new Map();
+    throw new Error('主产物为二进制文件，无法直接核对本批参数（' + [...names.keys()].join('、') + '）；请在“放到哪”并列一份文本/HTML 核对摘要标明本批参数（若“放到哪”是目录，请在“实跑取样”第 2 项指向该摘要文件）');
   }
   const actual = result || new Map();
   for (const [name, expected] of actual.size || !allowMissing ? names : []) {

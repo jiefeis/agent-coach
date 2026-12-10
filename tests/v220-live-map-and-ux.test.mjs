@@ -244,6 +244,47 @@ test('V22-02 列表字段、前导零步号、compareIO pending 黄灯映射与�
   runAndAcceptStep(proj, rows[1], { omitIO: true });
   execTool('flow', proj.dir, ['--refresh'], '通过');
   assert.equal(liveMeta(proj.dir).steps[1][2], 'verified');
+
+  // 4) 快跑档兼容 - 怎么做：写程序（scripts\01_认出输入.js）
+  const fastProj = buildStepsProject('快跑列表字段', rows);
+  execTool('flow', fastProj.dir, [], '通过');
+  put(fastProj.dir, 'docs/PROJECT_INDEX.md', '当前站：4 一步一票\n搭建教练版本：v2.2.0\n## 已确认\n- 快跑批次：2026-12-09｜01@1、02@1｜按快跑档推进\n');
+  put(fastProj.dir, 'scripts\\01_认出输入.js', '// step 1 fast\n');
+  put(fastProj.dir, 'work\\01-认出.txt', '实测值01：4\n');
+  put(fastProj.dir, 'work\\01-坏输入\\坏样例.csv', '单位\n元\n');
+  put(fastProj.dir, 'work\\01-坏输入\\结果.txt', '已拦截01：缺价格列\n');
+  const fastDraft = [
+    '# 票 01：认出输入',
+    '## 这一步（照运行表第 1 行）',
+    '- 从哪拿：输入 1',
+    '- 放到哪：work\\01-认出.txt',
+    `- 做什么：${rows[0][3]}`,
+    '- 怎么做：写程序（scripts\\01_认出输入.js）',
+    '## 验收单（第 1 版）',
+    `- 用哪份样例：${fastProj.sample}`,
+    '- 应得结果：实测值01：4',
+    '- 预期值来源：样例清点确认：共 4 条',
+    '- 应判错的例子：work\\01-坏输入\\坏样例.csv｜已拦截01：缺价格列',
+    '### AI 自检',
+    '- work\\01-认出.txt 含 实测值01：4',
+    '- work\\01-坏输入\\结果.txt 含 已拦截01：缺价格列',
+    '## 确认记录',
+    '',
+    '## 结果',
+    '',
+  ].join('\n');
+  put(fastProj.dir, 'docs/tickets/01-认出输入.md', fastDraft);
+  execTool('ticket', fastProj.dir, ['01'], '通过');
+  const fastConfirmed = fastDraft.replace('## 确认记录\n', '## 确认记录\n- 第 1 次确认（第 1 版）：2026-12-09｜按快跑档推进\n')
+    + '### 第 1 轮｜按第 1 次确认（第 1 版）\n'
+    + '实跑取样 ' + JSON.stringify([fastProj.sample, 'work\\01-认出.txt', '实测值01：4', 'work\\01-坏输入\\坏样例.csv', 'work\\01-坏输入\\结果.txt', '已拦截01：缺价格列']) + '\n';
+  put(fastProj.dir, 'docs/tickets/01-认出输入.md', fastConfirmed);
+  const fastAcc = execTool('accept', fastProj.dir, ['01'], '通过');
+  const fastReceipt = fastAcc.body.split(/\r?\n/).find((l) => l.startsWith(receiptTag));
+  assert.ok(fastReceipt, `快跑列表字段 accept 未输出 本批核验 行:\n${fastAcc.body}`);
+  put(fastProj.dir, 'docs/tickets/01-认出输入.md', fastConfirmed + fastAcc.body.split(/\r?\n/, 1)[0] + '\n' + fastReceipt + '\n');
+  execTool('flow', fastProj.dir, ['--refresh'], '通过');
+  assert.equal(liveMeta(fastProj.dir).steps[0][2], 'verified');
 });
 
 test('V22-03 二进制主产物安全处理：无参放行、有参明确中文拦截、并列文本摘要核验通过', windows, () => {
@@ -323,7 +364,7 @@ test('V22-03 二进制主产物安全处理：无参放行、有参明确中文�
   execTool('ticket', paramProj.dir, ['01'], '通过');
   put(paramProj.dir, 'docs/tickets/01-认出输入.md', paramTicket.replace('## 确认记录\n', '## 确认记录\n- 第 1 次确认（第 1 版）：2026-12-09｜就这样跑\n'));
   const blocked = execTool('accept', paramProj.dir, ['01'], '不通过');
-  assert.match(blocked.body, /主产物为二进制文件，无法直接核对本批参数（报告周）；请将“放到哪”改为产物目录或并列一份文本\/HTML 核对摘要文件标明本批参数/, blocked.body);
+  assert.match(blocked.body, /主产物为二进制文件，无法直接核对本批参数（报告周）；请在“放到哪”并列一份文本\/HTML 核对摘要标明本批参数（若“放到哪”是目录，请在“实跑取样”第 2 项指向该摘要文件）/, blocked.body);
 
   // 3) 并列文本核对摘要 output\01-周报.xlsx、output\01-核对摘要.md：正常核对参数通过，错批仍拦截
   const summaryRel = 'output\\01-核对摘要.md';
@@ -338,6 +379,173 @@ test('V22-03 二进制主产物安全处理：无参放行、有参明确中文�
   put(paramProj.dir, summaryRel, '参数｜报告周：W44\n共 4 条\n');
   const wrongBatch = execTool('accept', paramProj.dir, ['01'], '不通过');
   assert.match(wrongBatch.body, /报告周 应为 W45，实见 W44/, wrongBatch.body);
+
+  // 4) ① 产物为目录且 实跑取样[1] 指向目录下 .xlsx：报目录摘要指引；改指摘要后通过
+  const dirOut = 'output\\01-周报\\';
+  const dirXlsx = 'output\\01-周报\\结果.xlsx';
+  const dirRows = [
+    ['1', 'AI照规矩', '输入 1', '认出输入：输出周报目录。依据：例 1', dirOut, '—'],
+    ['2', '你', dirOut, '人工签收：核对。依据：例 2', '—', '核对｜对｜不对退回第1步'],
+  ];
+  const dirProj = buildStepsProject('目录二进制', dirRows, { draw: false, param: 'W45' });
+  put(dirProj.dir, dirXlsx, xlsxBytes);
+  put(dirProj.dir, 'work\\01-坏输入\\坏样例.csv', '单位\n元\n');
+  put(dirProj.dir, 'work\\01-坏输入\\结果.txt', '已拦截：缺价格列\n');
+  put(dirProj.dir, 'scripts\\01_步骤.js', '// dir binary\n');
+  const dirTicket = [
+    '# 票 01：认出输入',
+    '## 这一步（照运行表第 1 行）',
+    '从哪拿：输入 1',
+    '做什么：' + dirRows[0][3],
+    '怎么做：写程序（scripts\\01_步骤.js）',
+    '放到哪：' + dirOut,
+    '## 验收单（第 1 版）',
+    `- 用哪份样例：${dirProj.sample}`,
+    '- 应得结果：共 4 条',
+    '- 预期值来源：样例清点确认：4 条',
+    '- 应判错的例子：work\\01-坏输入\\坏样例.csv｜已拦截：缺价格列',
+    '### AI 自检',
+    `- 有 ${dirXlsx}`,
+    '- work\\01-坏输入\\结果.txt 含 已拦截：缺价格列',
+    '## 确认记录',
+    '',
+    '## 结果',
+    '',
+  ].join('\n');
+  put(dirProj.dir, 'docs/tickets/01-认出输入.md', dirTicket);
+  execTool('ticket', dirProj.dir, ['01'], '通过');
+  put(dirProj.dir, 'docs/tickets/01-认出输入.md', dirTicket.replace('## 确认记录\n', '## 确认记录\n- 第 1 次确认（第 1 版）：2026-12-09｜就这样跑\n')
+    + '### 第 1 轮｜按第 1 次确认（第 1 版）\n'
+    + '实跑取样 ' + JSON.stringify([dirProj.sample, dirXlsx, '共 4 条', 'work\\01-坏输入\\坏样例.csv', 'work\\01-坏输入\\结果.txt', '已拦截：缺价格列']) + '\n');
+  const dirBlocked = execTool('accept', dirProj.dir, ['01'], '不通过');
+  assert.match(dirBlocked.body, /若“放到哪”是目录，请在“实跑取样”第 2 项指向该摘要文件/, dirBlocked.body);
+
+  const dirSummary = 'output\\01-周报\\核对摘要.md';
+  put(dirProj.dir, dirSummary, '参数｜报告周：W45\n共 4 条\n');
+  const dirTicketOk = dirTicket.replace(`- 有 ${dirXlsx}`, `- 有 ${dirXlsx}\n- ${dirSummary} 含 共 4 条`);
+  put(dirProj.dir, 'docs/tickets/01-认出输入.md', dirTicketOk);
+  execTool('ticket', dirProj.dir, ['01'], '通过');
+  put(dirProj.dir, 'docs/tickets/01-认出输入.md', dirTicketOk.replace('## 确认记录\n', '## 确认记录\n- 第 1 次确认（第 1 版）：2026-12-09｜就这样跑\n')
+    + '### 第 1 轮｜按第 1 次确认（第 1 版）\n'
+    + '实跑取样 ' + JSON.stringify([dirProj.sample, dirSummary, '共 4 条', 'work\\01-坏输入\\坏样例.csv', 'work\\01-坏输入\\结果.txt', '已拦截：缺价格列']) + '\n');
+  execTool('accept', dirProj.dir, ['01'], '通过');
+
+  // 5) ② OLE 头 (.wps / .xls) 与未知二进制 (.dat) 统一走清晰中文摘要指引，不泄出 encoded data was not valid
+  const oleBytes = Buffer.concat([Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0xff, 0xfe]), Buffer.from('binary ole')]);
+  const rawBinBytes = Buffer.from([0xff, 0xfe, 0x00, 0x80, 0x90, 0xa0]);
+  for (const [ext, bytes] of [['wps', oleBytes], ['xls', oleBytes], ['dat', rawBinBytes]]) {
+    const outBin = `output\\01-周报.${ext}`;
+    const bRows = [
+      ['1', 'AI照规矩', '输入 1', '认出输入：输出周报。依据：例 1', outBin, '—'],
+      ['2', '你', outBin, '人工签收：核对。依据：例 2', '—', '核对｜对｜不对退回第1步'],
+    ];
+    const bProj = buildStepsProject('魔数兜底-' + ext, bRows, { draw: false, param: 'W45' });
+    put(bProj.dir, outBin, bytes);
+    put(bProj.dir, 'work\\01-坏输入\\坏样例.csv', '单位\n元\n');
+    put(bProj.dir, 'work\\01-坏输入\\结果.txt', '已拦截：缺价格列\n');
+    put(bProj.dir, 'scripts\\01_步骤.js', '// binary\n');
+    const bTicket = [
+      '# 票 01：认出输入',
+      '## 这一步（照运行表第 1 行）',
+      '从哪拿：输入 1',
+      '做什么：' + bRows[0][3],
+      '怎么做：写程序（scripts\\01_步骤.js）',
+      '放到哪：' + outBin,
+      '## 验收单（第 1 版）',
+      `- 用哪份样例：${bProj.sample}`,
+      '- 应得结果：共 4 条',
+      '- 预期值来源：样例清点确认：4 条',
+      '- 应判错的例子：work\\01-坏输入\\坏样例.csv｜已拦截：缺价格列',
+      '### AI 自检',
+      `- 有 ${outBin}`,
+      '- work\\01-坏输入\\结果.txt 含 已拦截：缺价格列',
+      '## 确认记录',
+      '',
+      '## 结果',
+      '',
+    ].join('\n');
+    put(bProj.dir, 'docs/tickets/01-认出输入.md', bTicket);
+    execTool('ticket', bProj.dir, ['01'], '通过');
+    put(bProj.dir, 'docs/tickets/01-认出输入.md', bTicket.replace('## 确认记录\n', '## 确认记录\n- 第 1 次确认（第 1 版）：2026-12-09｜就这样跑\n'));
+    const bBlocked = execTool('accept', bProj.dir, ['01'], '不通过');
+    assert.match(bBlocked.body, /主产物为二进制文件，无法直接核对本批参数（报告周）；请在“放到哪”并列一份文本\/HTML 核对摘要标明本批参数/, bBlocked.body);
+    assert.doesNotMatch(bBlocked.body, /encoded data was not valid/i, bBlocked.body);
+  }
+
+  // 6) ③ 老项目（v2.0.0，allowMissing=true）带批次参数单文件 .xlsx 不报红灯退化，scan 也不误判 red
+  const legacyProj = buildStepsProject('老项目二进制', paramRows, { draw: false, param: 'W45', version: 'v2.0.0' });
+  put(legacyProj.dir, outXlsx, xlsxBytes);
+  put(legacyProj.dir, 'work\\01-坏输入\\坏样例.csv', '单位\n元\n');
+  put(legacyProj.dir, 'work\\01-坏输入\\结果.txt', '已拦截：缺价格列\n');
+  put(legacyProj.dir, 'scripts\\01_步骤.js', '// legacy binary\n');
+  put(legacyProj.dir, 'docs/tickets/01-认出输入.md', paramTicket);
+  execTool('ticket', legacyProj.dir, ['01'], '通过');
+  put(legacyProj.dir, 'docs/tickets/01-认出输入.md', paramTicket.replace('## 确认记录\n', '## 确认记录\n- 第 1 次确认（第 1 版）：2026-12-09｜就这样跑\n')
+    + '### 第 1 轮｜按第 1 次确认（第 1 版）\n');
+  execTool('accept', legacyProj.dir, ['01'], '通过');
+  const legacyScan = fresh('老项目二进制体检');
+  execTool('scan', legacyScan, [legacyProj.dir], '通过');
+  const legacyScanSteps = JSON.parse(/<script type="application\/json" id="scan-data">([^\n]+)<\/script>/.exec(read(legacyScan, 'docs/check/scan-map.html'))[1]);
+  assert.notEqual(legacyScanSteps[0].state, 'red', JSON.stringify(legacyScanSteps[0]));
+
+  // 7) ④ 无参单文件 .xlsx 写了 实跑取样 指向 .xlsx 自身：flow --refresh 明确中文摘要提示（非裸 不是 UTF-8）；并列 .md 摘要后全绿 verified
+  const liveBinRows = [
+    ['1', 'AI照规矩', '输入 1', '认出输入：输出周报。依据：例 1', outXlsx, '—'],
+    ['2', '你', outXlsx, '人工签收：核对。依据：例 2', '—', '核对｜对｜不对退回第1步'],
+  ];
+  const liveBin = buildStepsProject('无参xlsx实跑取样', liveBinRows, { draw: true });
+  execTool('flow', liveBin.dir, [], '通过');
+  put(liveBin.dir, outXlsx, xlsxBytes);
+  put(liveBin.dir, 'work\\01-坏输入\\坏样例.csv', '单位\n元\n');
+  put(liveBin.dir, 'work\\01-坏输入\\结果.txt', '已拦截：缺价格列\n');
+  put(liveBin.dir, 'scripts\\01_步骤.js', '// binary\n');
+  const liveBinTicket = [
+    '# 票 01：认出输入',
+    '## 这一步（照运行表第 1 行）',
+    '从哪拿：输入 1',
+    '做什么：' + liveBinRows[0][3],
+    '怎么做：写程序（scripts\\01_步骤.js）',
+    '放到哪：' + outXlsx,
+    '## 验收单（第 1 版）',
+    `- 用哪份样例：${liveBin.sample}`,
+    '- 应得结果：共 4 条',
+    '- 预期值来源：样例清点确认：4 条',
+    '- 应判错的例子：work\\01-坏输入\\坏样例.csv｜已拦截：缺价格列',
+    '### AI 自检',
+    `- 有 ${outXlsx}`,
+    '- work\\01-坏输入\\结果.txt 含 已拦截：缺价格列',
+    '## 确认记录',
+    '',
+    '## 结果',
+    '',
+  ].join('\n');
+  put(liveBin.dir, 'docs/tickets/01-认出输入.md', liveBinTicket);
+  execTool('ticket', liveBin.dir, ['01'], '通过');
+  put(liveBin.dir, 'docs/tickets/01-认出输入.md', liveBinTicket.replace('## 确认记录\n', '## 确认记录\n- 第 1 次确认（第 1 版）：2026-12-09｜就这样跑\n')
+    + '### 第 1 轮｜按第 1 次确认（第 1 版）\n'
+    + '实跑取样 ' + JSON.stringify([liveBin.sample, outXlsx, '共 4 条', 'work\\01-坏输入\\坏样例.csv', 'work\\01-坏输入\\结果.txt', '已拦截：缺价格列']) + '\n');
+  execTool('accept', liveBin.dir, ['01'], '通过');
+  execTool('flow', liveBin.dir, ['--refresh'], '通过');
+  const binBlockedStep = liveMeta(liveBin.dir).steps[0];
+  assert.equal(binBlockedStep[2], 'blocked');
+  assert.match(binBlockedStep[3], /主产物 output\\01-周报\.xlsx 为二进制文件，无法直接校验实测摘值；请在「放到哪」并列一份文本\/HTML 核对摘要，并将「实跑取样」第 2 项指向该摘要文件/);
+  assert.doesNotMatch(binBlockedStep[3], /不是 UTF-8/);
+
+  put(liveBin.dir, 'docs/run-flow.md', read(liveBin.dir, 'docs/run-flow.md').replaceAll(outXlsx, bothOut));
+  put(liveBin.dir, summaryRel, '共 4 条\n');
+  const liveSumTicket = liveBinTicket.replace(`放到哪：${outXlsx}`, `放到哪：${bothOut}`).replace(`- 有 ${outXlsx}`, `- 有 ${outXlsx}\n- ${summaryRel} 含 共 4 条`);
+  put(liveBin.dir, 'docs/tickets/01-认出输入.md', liveSumTicket);
+  execTool('ticket', liveBin.dir, ['01'], '通过');
+  const liveSumConfirmed = liveSumTicket.replace('## 确认记录\n', '## 确认记录\n- 第 1 次确认（第 1 版）：2026-12-09｜就这样跑\n')
+    + '### 第 1 轮｜按第 1 次确认（第 1 版）\n'
+    + '实跑取样 ' + JSON.stringify([liveBin.sample, summaryRel, '共 4 条', 'work\\01-坏输入\\坏样例.csv', 'work\\01-坏输入\\结果.txt', '已拦截：缺价格列']) + '\n';
+  put(liveBin.dir, 'docs/tickets/01-认出输入.md', liveSumConfirmed);
+  const liveSumAcc = execTool('accept', liveBin.dir, ['01'], '通过');
+  const liveSumReceipt = liveSumAcc.body.split(/\r?\n/).find((l) => l.startsWith(receiptTag));
+  assert.ok(liveSumReceipt, `并列 .md 摘要 accept 未输出 本批核验 行:\n${liveSumAcc.body}`);
+  put(liveBin.dir, 'docs/tickets/01-认出输入.md', liveSumConfirmed + liveSumAcc.body.split(/\r?\n/, 1)[0] + '\n' + liveSumReceipt + '\n');
+  execTool('flow', liveBin.dir, ['--refresh'], '通过');
+  assert.equal(liveMeta(liveBin.dir).steps[0][2], 'verified');
 });
 
 test('V22-04 RUN 口令放行干净确认/同意，严拦票前缀/反问/否定，括号补充条件给精准提示', windows, () => {
@@ -373,14 +581,14 @@ test('V22-04 RUN 口令放行干净确认/同意，严拦票前缀/反问/否定
     if (pat) assert.match(res.body, pat, `${quote}\n${res.body}`);
   };
 
-  for (const good of ['确认', '确认。', '好的，同意', '行，确认跑吧！', 'OK，同意', '就这样跑', '票 01，就这样跑', '票 01 验收单确认｜确认跑']) {
+  for (const good of ['确认', '确认。', '好的，同意', '行，确认跑吧！', 'OK，同意', 'ok，确认', '就这样跑', '票 01，就这样跑', '票 01 验收单确认｜确认跑']) {
     checkQuote(good, '通过');
   }
-  for (const bad of ['票 01 验收单确认', '票 01 验收单确认。', '票 01 确认', '票 01，同意', '确认一下？', '先确认不跑', '确认，等我改完再跑', '不要同意', '就这样改', '开始吧', '通过', '继续']) {
+  for (const bad of ['票 01 验收单确认', '票 01 验收单确认。', '票 01 确认', '票０１，确认', '票 01，同意', '确认一下？', '先确认不跑', '确认，等我改完再跑', '不要同意', '就这样改', '开始吧', '通过', '继续']) {
     checkQuote(bad, '不通过', /未获准运行|运行许可/);
   }
   const parenPrompt = /确认原话带有括号补充条件，请先把新条件写进验收单再重新确认开跑/;
-  for (const paren of ['就这样跑（第 3 列先别动）', '确认(跳过异常行)', '同意（仅处理前 10 行）', '票 01 验收单确认｜就这样跑（第 3 列先别动）']) {
+  for (const paren of ['就这样跑（第 3 列先别动）', '确认(跳过异常行)', '同意（仅处理前 10 行）', '票 01 验收单确认｜就这样跑（第 3 列先别动）', '按快跑档推进（第 3 步也连着跑）']) {
     checkQuote(paren, '不通过', parenPrompt);
   }
 });
@@ -430,6 +638,47 @@ test('V22-05 files 4/5 放行 scripts/*.py，快跑档依然仅认 .js', windows
   ].join('\n'));
   const fastPy = execTool('accept', proj.dir, ['01'], '不通过');
   assert.match(fastPy.body, /独立脚本/);
+
+  // 常规单使用 scripts\01_认出输入.py 全链路闭环：ticket 01 -> accept 01 -> flow --refresh -> files 4
+  const pyE2E = buildStepsProject('py单票闭环', rows, { draw: true });
+  execTool('flow', pyE2E.dir, [], '通过');
+  put(pyE2E.dir, 'scripts\\01_认出输入.py', '# python step 1\n');
+  put(pyE2E.dir, 'work\\01-认出.txt', '共 4 条\n');
+  put(pyE2E.dir, 'work\\01-坏输入\\坏样例.csv', '单位\n元\n');
+  put(pyE2E.dir, 'work\\01-坏输入\\结果.txt', '已拦截01：缺价格列\n');
+  const pyDraft = [
+    '# 票 01：认出输入',
+    '## 这一步（照运行表第 1 行）',
+    '从哪拿：输入 1',
+    `做什么：${rows[0][3]}`,
+    '怎么做：写程序（scripts\\01_认出输入.py）',
+    '放到哪：work\\01-认出.txt',
+    '## 验收单（第 1 版）',
+    `- 用哪份样例：${pyE2E.sample}`,
+    '- 应得结果：共 4 条',
+    '- 预期值来源：样例清点确认：共 4 条',
+    '- 应判错的例子：work\\01-坏输入\\坏样例.csv｜已拦截01：缺价格列',
+    '### AI 自检',
+    '- work\\01-认出.txt 含 共 4 条',
+    '- work\\01-坏输入\\结果.txt 含 已拦截01：缺价格列',
+    '## 确认记录',
+    '',
+    '## 结果',
+    '',
+  ].join('\n');
+  put(pyE2E.dir, 'docs/tickets/01-认出输入.md', pyDraft);
+  execTool('ticket', pyE2E.dir, ['01'], '通过');
+  const pyConfirmed = pyDraft.replace('## 确认记录\n', '## 确认记录\n- 第 1 次确认（第 1 版）：2026-12-09｜就这样跑\n')
+    + '### 第 1 轮｜按第 1 次确认（第 1 版）\n'
+    + '实跑取样 ' + JSON.stringify([pyE2E.sample, 'work\\01-认出.txt', '共 4 条', 'work\\01-坏输入\\坏样例.csv', 'work\\01-坏输入\\结果.txt', '已拦截01：缺价格列']) + '\n';
+  put(pyE2E.dir, 'docs/tickets/01-认出输入.md', pyConfirmed);
+  const pyAcc = execTool('accept', pyE2E.dir, ['01'], '通过');
+  const pyReceipt = pyAcc.body.split(/\r?\n/).find((l) => l.startsWith(receiptTag));
+  assert.ok(pyReceipt, `常规单 .py accept 未输出 本批核验 行:\n${pyAcc.body}`);
+  put(pyE2E.dir, 'docs/tickets/01-认出输入.md', pyConfirmed + pyAcc.body.split(/\r?\n/, 1)[0] + '\n' + pyReceipt + '\n');
+  execTool('flow', pyE2E.dir, ['--refresh'], '通过');
+  assert.equal(liveMeta(pyE2E.dir).steps[0][2], 'verified');
+  execTool('files', pyE2E.dir, ['4'], '通过');
 });
 
 test('V22-06 finish() stdout 防压缩失忆＋弹图锚点，不污染任何 .txt 与失败末三行锁', windows, () => {
@@ -593,7 +842,12 @@ test('V22-07 Playwright 真浏览器实测新版活地图：后台保底角标�
           assert.equal(await card3.locator('textarea').evaluate((f) => f.value), expectEmpty);
         }
 
-        await card3.locator('.edit-input').fill('删掉第 3 列');
+        const editInput = card3.locator('.edit-input');
+        await editInput.click();
+        await editInput.fill('删掉第 3 列');
+        await page.keyboard.press('ArrowLeft');
+        await page.keyboard.press('ArrowRight');
+        assert.equal(await page.locator('.card:visible').getAttribute('data-card'), '3');
         await btn.click();
         const expectFilled = '我要改第 3 步「算均价」：删掉第 3 列。请先用大白话和我对齐改动范围，再同步更新运行表、活地图和对应任务单。';
         if (granted) {
@@ -611,6 +865,64 @@ test('V22-07 Playwright 真浏览器实测新版活地图：后台保底角标�
       }
     });
   }
+
+  await t.test('bgSafeSteps 边界校验：AI看情况、人工停点、洗稿、清洗后汇总均不显示后台保底角标', async () => {
+    const cases = [
+      {
+        name: '第1步AI看情况',
+        rows: [
+          ['1', 'AI看情况', '输入 1', '认出输入：识别。依据：例 1', 'work\\01-认出.txt', '—'],
+          ['2', 'AI照规矩', 'work\\01-认出.txt', '清洗数据：清洗。依据：例 1', 'output\\02-清洗.txt', '—'],
+          ['3', '你', 'output\\02-清洗.txt', '人工签收：查看。依据：例 2', '—', '核对｜对｜不对退回第2步'],
+        ],
+        expectBg: [false, false, false],
+      },
+      {
+        name: '第1步有人工停点',
+        rows: [
+          ['1', 'AI照规矩', '输入 1', '认出输入：识别。依据：例 1', 'work\\01-认出.txt', '核输入｜无误｜不对退回第1步'],
+          ['2', 'AI照规矩', 'work\\01-认出.txt', '清洗数据：清洗。依据：例 1', 'output\\02-清洗.txt', '—'],
+          ['3', '你', 'output\\02-清洗.txt', '人工签收：查看。依据：例 2', '—', '核对｜对｜不对退回第2步'],
+        ],
+        expectBg: [false, false, false],
+      },
+      {
+        name: '第2步短名为洗稿',
+        rows: [
+          ['1', 'AI照规矩', '输入 1', '认出输入：识别。依据：例 1', 'work\\01-认出.txt', '—'],
+          ['2', 'AI照规矩', 'work\\01-认出.txt', '洗稿：润色正文。依据：例 1', 'output\\02-洗稿.txt', '—'],
+          ['3', '你', 'output\\02-洗稿.txt', '人工签收：查看。依据：例 2', '—', '核对｜对｜不对退回第2步'],
+        ],
+        expectBg: [true, false, false],
+      },
+      {
+        name: '第2步短名为清洗后汇总',
+        rows: [
+          ['1', 'AI照规矩', '输入 1', '认出输入：识别。依据：例 1', 'work\\01-认出.txt', '—'],
+          ['2', 'AI照规矩', 'work\\01-认出.txt', '清洗后汇总：输出总表。依据：例 1', 'output\\02-汇总.txt', '—'],
+          ['3', '你', 'output\\02-汇总.txt', '人工签收：查看。依据：例 2', '—', '核对｜对｜不对退回第2步'],
+        ],
+        expectBg: [true, false, false],
+      },
+    ];
+    const context = await browser.newContext({ viewport: { width: 728, height: 900 }, offline: true, serviceWorkers: 'block' });
+    try {
+      const page = await context.newPage();
+      page.setDefaultTimeout(5000);
+      for (const c of cases) {
+        const p = buildStepsProject('bg-' + c.name, c.rows, { draw: true });
+        execTool('flow', p.dir, [], '通过');
+        await page.goto(pathToFileURL(path.join(p.dir, 'docs/run-flow.html')).href);
+        for (const [idx, wantBg] of c.expectBg.entries()) {
+          const stepNum = idx + 1;
+          assert.equal(await page.locator(`.card[data-card="${stepNum}"] .bg-badge`).count(), wantBg ? 1 : 0, `${c.name} 第${stepNum}步 card .bg-badge`);
+          assert.equal(await page.locator(`.scene:visible [data-step="${stepNum}"] .bg-tag`).count(), wantBg ? 1 : 0, `${c.name} 第${stepNum}步 scene .bg-tag`);
+        }
+      }
+    } finally {
+      await context.close();
+    }
+  });
 });
 
 test('V22-08 双历史版本真包兼容：v2.0.0 与 v2.1.0 生成的活地图无损识别并升级到 v2.2.0', windows, () => {
