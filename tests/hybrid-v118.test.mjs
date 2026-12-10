@@ -225,8 +225,8 @@ test('Case 6 · 从安装包实际解压，贯穿五站并校验哈希', windows
   const psEnv = { ...process.env };
   for (const key of Object.keys(psEnv)) if (key.toUpperCase() === 'PSMODULEPATH') delete psEnv[key];
   invoke('powershell.exe',['-NoProfile','-NonInteractive','-File',path.join(build,'工具','pack-release.ps1')],{ cwd:root, env:psEnv });
-  const releaseName = 'agent-coach-v2.1.0-20261125.zip';
-  const rebuilt = path.join(build, 'releases', 'v2.1.0');
+  const releaseName = 'agent-coach-v2.2.0-20261209.zip';
+  const rebuilt = path.join(build, 'releases', 'v2.2.0');
   const releaseDirs = process.env.AGENT_COACH_TEST_RELEASE
     ? [rebuilt, process.env.AGENT_COACH_TEST_RELEASE]
     : [rebuilt];

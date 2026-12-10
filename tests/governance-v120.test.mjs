@@ -20,11 +20,11 @@ test('v1.20 跨文件静态契约：版本号、五站总览口令、完成清�
   const check0 = fs.readFileSync(path.join(root, '做法', '0-体检.md'), 'utf8');
   const repair0 = fs.readFileSync(path.join(root, '做法', '0-修复复诊.md'), 'utf8');
 
-  assert.match(agents.split(/\r?\n/)[0], /v2\.1\.0/);
-  assert.match(readme, /当前版本：\*\*v2\.1\.0\*\*/);
-  assert.match(readme, /releases\/v2\.1\.0\/agent-coach-v2\.1\.0-20261125\.zip/);
+  assert.match(agents.split(/\r?\n/)[0], /v2\.2\.0/);
+  assert.match(readme, /当前版本：\*\*v2\.2\.0\*\*/);
+  assert.match(readme, /releases\/v2\.2\.0\/agent-coach-v2\.2\.0-20261209\.zip/);
   assert.match(readme, /仅定稿尾票.*接班后须说 `就这样跑`/);
-  assert.match(overview, /Agent 搭建教练 v2\.1\.0：五站总览/);
+  assert.match(overview, /Agent 搭建教练 v2\.2\.0：五站总览/);
   assert.ok(fs.existsSync(path.join(root,'工具/eli5-report.mjs')));
   assert.ok(fs.existsSync(path.join(root,'做法/业务网页-ELI5.md')));
   assert.match(packScript, /\$OutDir = Join-Path \$RepoRoot "releases\\\$Version"/);

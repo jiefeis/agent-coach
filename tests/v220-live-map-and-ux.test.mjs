@@ -1,0 +1,706 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { after, test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const repo = fileURLToPath(new URL('../', import.meta.url));
+const product = process.env.COACH_PRODUCT || repo;
+const checker = path.join(product, '工具/coach-check.mjs');
+const renderer = path.join(product, '工具/eli5-report.mjs');
+const windows = { skip: process.platform !== 'win32' };
+const temp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'coach-v220-')));
+after(() => fs.rmSync(temp, { recursive: true, force: true }));
+
+const psEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toUpperCase() !== 'PSMODULEPATH'));
+const sha = (b) => createHash('sha256').update(b).digest('hex');
+const read = (dir, rel) => fs.readFileSync(path.join(dir, rel), 'utf8');
+const put = (dir, rel, val) => {
+  const f = path.join(dir, rel);
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, val);
+};
+const fresh = (name) => fs.mkdtempSync(path.join(temp, name + '-'));
+const verdict = (text) => text.split(/\r?\n/, 1)[0].split('｜').at(-1);
+const receiptTag = '本批核验 ';
+const islandRe = /<script type="application\/json" id="coach-live-map-meta">([^\n]+)<\/script>/;
+const liveMeta = (dir) => JSON.parse(islandRe.exec(read(dir, 'docs/run-flow.html'))[1]);
+
+function unpack(zip, dest) {
+  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    '$ErrorActionPreference="Stop"; Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::ExtractToDirectory($env:V220_ZIP,$env:V220_DEST)'],
+    { env: { ...psEnv, V220_ZIP: zip, V220_DEST: dest } });
+}
+
+function runTool(cmd, dir, args = [], script = checker) {
+  const r = spawnSync(process.execPath, [script, cmd, dir, ...args], { encoding: 'utf8', timeout: 50000 });
+  assert.ifError(r.error);
+  return r;
+}
+
+function execTool(cmd, dir, args = [], expectedVerdict = null, script = checker) {
+  const r = runTool(cmd, dir, args, script);
+  assert.equal(r.status, 0, `${cmd} failed: ${r.stderr}\n${r.stdout}`);
+  const file = path.join(dir, 'docs/check', cmd + '.txt');
+  const body = fs.readFileSync(file, 'utf8');
+  if (expectedVerdict) assert.equal(verdict(body), expectedVerdict, `${cmd}\n${body}`);
+  return { ...r, body };
+}
+
+function requirePlaywright(t) {
+  const value = process.env.AGENT_COACH_TEST_PLAYWRIGHT;
+  if (value) return value;
+  assert.ok(!process.env.AGENT_COACH_DIAG_EVIDENCE && !(process.env.AGENT_COACH_TEST_RELEASE || process.env.CI),
+    '正式验收必须设置 AGENT_COACH_TEST_PLAYWRIGHT');
+  t.skip('未设置 AGENT_COACH_TEST_PLAYWRIGHT');
+}
+
+function buildStepsProject(name, stepsRows, { draw = true, param = '', version = 'v2.2.0' } = {}) {
+  const dir = fresh(name);
+  execTool('init', dir, [], '通过');
+  const pattern = param ? '价格-<报告周>.csv；本次 ' + param : '价格.csv';
+  const sample = 'inputs\\01-认出输入\\价格' + (param ? '-' + param : '') + '.csv';
+  put(dir, 'docs/PROJECT_INDEX.md', `当前站：4 一步一票\n搭建教练版本：${version}\n## 已确认\n`);
+  put(dir, 'AGENTS.md', `# ${name}\n## 步骤\n共 ${stepsRows.length} 步。\n`);
+  put(dir, 'README.md', `# ${name}\n`);
+  put(dir, 'docs/INTAKE.md', '## ⑥ 架构推荐\n信号：固定\n架构：固定流程（Workflow／编排组织类，单 Agent）\n因为：固定\n第一版：按表\n');
+  put(dir, 'docs/run-flow.md', [
+    '# 运行表：' + name,
+    '本轮图：' + (draw ? '出图' : '不画图'),
+    '流程就这样：2026-12-09',
+    '## 输入清单',
+    '| 输入 N | 放哪 | 文件名规则 | 必须有的栏目（含单位；缺栏目怎么办） | 一次几份 | 样例文件 | 反例文件 |',
+    '|---|---|---|---|---|---|---|',
+    `| 输入 1 | inputs\\01-认出输入\\ | ${pattern} | 价格（元/吨），缺列就停 | 一份 | ${sample} | — |`,
+    '## 运行表',
+    '| 第几步 | 谁做 | 从哪拿 | 做什么 | 放到哪 | 你要判断什么 |',
+    '|---|---|---|---|---|---|',
+    ...stepsRows.map((r) => '| ' + r.join(' | ') + ' |'),
+    '',
+  ].join('\n'));
+  put(dir, sample, '价格\n16200\n16800\n17100\n17200\n');
+  const matData = '价格\n16200\n16800\n17100\n17200\n';
+  put(dir, 'materials\\价格.csv', matData);
+  put(dir, 'docs/check/materials-基线.txt', `materials 基线｜2026-12-09｜第 1 站｜文件｜字节｜SHA-256\nmaterials\\价格.csv｜${Buffer.byteLength(matData)}｜${sha(matData)}\n`);
+  return { dir, sample, rows: stepsRows, param };
+}
+
+function runAndAcceptStep(proj, row, { param = '', confirm = '就这样跑', listStep = false, leadingZero = false, omitIO = false } = {}) {
+  const { dir, sample } = proj;
+  const n = row[0].padStart(2, '0');
+  const target = row[4];
+  const badSample = `work\\${n}-坏输入\\坏样例.csv`;
+  const badOut = `work\\${n}-坏输入\\结果.txt`;
+  const script = `scripts\\${n}_步骤.js`;
+  const val = `实测值${n}：4`;
+  const why = `已拦截${n}：缺价格列`;
+  put(dir, badSample, '单位\n元\n');
+  put(dir, target, (param ? `参数｜报告周：${param}\n` : '') + val + '\n');
+  put(dir, badOut, why + '\n');
+  put(dir, script, '// step script\n');
+  const stepPrefix = listStep ? '- ' : '';
+  const stepNo = leadingZero ? n : row[0];
+  const ticketBody = [
+    `# 票 ${n}：${row[3].split('：')[0]}`,
+    `## 这一步（照运行表第 ${stepNo} 行）`,
+    ...(omitIO ? [] : [`${stepPrefix}从哪拿：${row[2]}`, `${stepPrefix}放到哪：${target}`]),
+    `${stepPrefix}做什么：${row[3]}`,
+    `${stepPrefix}怎么做：写程序（${script}）`,
+    '## 验收单（第 1 版）',
+    `- 用哪份样例：${sample}`,
+    `- 应得结果：${val}`,
+    `- 预期值来源：${n === '01' ? '样例清点确认：共 4 条' : '边界小样核定：4 条对得上'}`,
+    `- 应判错的例子：${badSample}｜${why}`,
+    '### AI 自检',
+    `- ${target} 含 ${val}`,
+    `- ${badOut} 含 ${why}`,
+    '## 确认记录',
+    '',
+    '## 结果',
+    '',
+  ].join('\n');
+  const rel = `docs/tickets/${n}-${row[3].split('：')[0]}.md`;
+  put(dir, rel, ticketBody);
+  execTool('ticket', dir, [n], '通过');
+  const confirmed = ticketBody.replace('## 确认记录\n', `## 确认记录\n- 第 1 次确认（第 1 版）：2026-12-09｜${confirm}\n`)
+    + '### 第 1 轮｜按第 1 次确认（第 1 版）\n'
+    + '实跑取样 ' + JSON.stringify([sample, target, val, badSample, badOut, why]) + '\n';
+  put(dir, rel, confirmed);
+  const res = execTool('accept', dir, [n], '通过');
+  const receipt = res.body.split(/\r?\n/).find((l) => l.startsWith(receiptTag));
+  assert.ok(receipt, `票 ${n} accept 未输出 本批核验 行:\n${res.body}`);
+  put(dir, rel, confirmed + res.body.split(/\r?\n/, 1)[0] + '\n' + receipt + '\n');
+  return { rel, receipt, target, val };
+}
+
+test('V22-01 已过票 1–6 微调运行表「做什么」措辞不亮活地图假红灯、不漏写 VERIFY_ROW、scan 仍出黄灯且图内红灯给提醒', windows, () => {
+  const rows = [
+    ['1', 'AI照规矩', '输入 1', '认出输入：读取当批报价表。依据：例 1', 'work\\01-认出.txt', '—'],
+    ['2', 'AI照规矩', 'work\\01-认出.txt', '清洗数据：剔除空行与小计。依据：例 1', 'work\\02-清洗.txt', '—'],
+    ['3', 'AI照规矩', 'work\\02-清洗.txt', '分组归类：按品类归并明细。依据：例 2', 'work\\03-归类.txt', '—'],
+    ['4', 'AI照规矩', 'work\\03-归类.txt', '算日均价：求四日价格均值。依据：例 2', 'work\\04-均价.txt', '—'],
+    ['5', 'AI照规矩', 'work\\04-均价.txt', '检查异常：核对波动边界值。依据：例 2', 'work\\05-异常.txt', '—'],
+    ['6', 'AI照规矩', 'work\\05-异常.txt', '整理输出：生成周报文本稿。依据：例 2', 'output\\06-周报.txt', '—'],
+    ['7', '你', 'output\\06-周报.txt', '人工签收：最终核对交付。依据：例 3', '—', '对数字｜账实相符｜不对退回第6步'],
+  ];
+  const proj = buildStepsProject('六票微调', rows);
+  execTool('flow', proj.dir, [], '通过');
+  const tickets = [];
+  for (let i = 0; i < 6; i++) tickets.push(runAndAcceptStep(proj, rows[i]));
+  execTool('flow', proj.dir, ['--refresh'], '通过');
+  assert.deepEqual(liveMeta(proj.dir).steps.slice(0, 6).map((s) => s[2]), new Array(6).fill('verified'));
+
+  // 微调运行表第 1-6 步「做什么」措辞，票面留原非空「做什么」
+  let flowText = read(proj.dir, 'docs/run-flow.md');
+  for (let i = 0; i < 6; i++) {
+    flowText = flowText.replace(rows[i][3], rows[i][3] + '（措辞润色）');
+  }
+  put(proj.dir, 'docs/run-flow.md', flowText);
+
+  // 未重跑 accept 前刷新活地图，绝不报「这张单和运行表对不上」红灯
+  execTool('flow', proj.dir, ['--refresh'], '通过');
+  assert.ok(liveMeta(proj.dir).steps.slice(0, 6).every((s) => s[2] !== 'blocked'));
+
+  for (let i = 0; i < 6; i++) {
+    const n = String(i + 1).padStart(2, '0');
+    const acc = execTool('accept', proj.dir, [n], '通过');
+    assert.match(acc.body, /^· .*做什么/m, acc.body);
+    const receipt = acc.body.split(/\r?\n/).find((l) => l.startsWith(receiptTag));
+    assert.ok(receipt, `票 ${n} 修改「做什么」措辞后漏写 VERIFY_ROW:\n${acc.body}`);
+    const tRel = tickets[i].rel;
+    const oldBody = read(proj.dir, tRel).split(/\r?\n/).filter((l) => !l.includes('｜accept｜票 ') && !l.startsWith(receiptTag)).join('\n');
+    put(proj.dir, tRel, oldBody + '\n' + acc.body.split(/\r?\n/, 1)[0] + '\n' + receipt + '\n');
+  }
+  const refreshed = execTool('flow', proj.dir, ['--refresh'], '通过');
+  assert.doesNotMatch(refreshed.body, /图内有红灯卡点/);
+  const metaAfter = liveMeta(proj.dir);
+  assert.deepEqual(metaAfter.steps.slice(0, 6).map((s) => s[2]), new Array(6).fill('verified'));
+
+  // 守住 审计4：scan 仍对「做什么」差异出黄灯「票面待核」
+  const scanOut = fresh('六票微调体检');
+  const sc = execTool('scan', scanOut, [proj.dir], '通过');
+  assert.match(sc.body, /^· 内容①：票 01"做什么"差异未核/m, sc.body);
+  const scanHtml = read(scanOut, 'docs/check/scan-map.html');
+  const scanSteps = JSON.parse(/<script type="application\/json" id="scan-data">([^\n]+)<\/script>/.exec(scanHtml)[1]);
+  assert.equal(scanSteps[0].state, 'yellow');
+  assert.ok(scanSteps[0].facts.some((f) => f.title === '票面待核'));
+
+  // 若图内存在真实 blocked 卡点且字节一致，flow 必须补 note 提醒
+  put(proj.dir, 'work\\01-认出.txt', '被改坏且不含实测值\n');
+  execTool('flow', proj.dir, ['--refresh'], '通过');
+  assert.equal(liveMeta(proj.dir).steps[0][2], 'blocked');
+  const sameFlow = execTool('flow', proj.dir, [], '通过');
+  assert.match(sameFlow.body, /^· 图内有红灯卡点，请先查明对应步骤$/m, sameFlow.body);
+});
+
+test('V22-02 列表字段、前导零步号、compareIO pending 黄灯映射与无读写字段兼容', windows, () => {
+  const rows = [
+    ['1', 'AI照规矩', '输入 1', '认出输入：读取当批报价表。依据：例 1', 'work\\01-认出.txt', '—'],
+    ['2', 'AI照规矩', 'work\\01-认出.txt', '清洗数据：整理表格。依据：例 1', 'work\\02-清洗.txt', '—'],
+    ['3', '你', 'work\\02-清洗.txt', '人工签收：查看交付。依据：例 2', '—', '核数字｜一致｜不对退回第2步'],
+  ];
+  const proj = buildStepsProject('口径统一', rows);
+  execTool('flow', proj.dir, [], '通过');
+
+  // 1) 列表行 - 从哪拿： / - 放到哪： + 前导零 第 01 行
+  runAndAcceptStep(proj, rows[0], { listStep: true, leadingZero: true });
+  execTool('flow', proj.dir, ['--refresh'], '通过');
+  assert.equal(liveMeta(proj.dir).steps[0][2], 'verified');
+
+  // 2) compareIO pending 映射为黄灯 pending（读写待核），且 scan 不误升 red
+  const pendingTicket = [
+    '# 票 02：清洗数据',
+    '## 这一步（照运行表第 02 行）',
+    '- 从哪拿：work\\01-认出.txt（或参考样例）',
+    '- 做什么：清洗数据：整理表格。依据：例 1',
+    '- 放到哪：work\\02-清洗.txt',
+    '## 验收单（第 1 版）',
+    '- 用哪份样例：' + proj.sample,
+    '- 应得结果：实测值02：4',
+    '- 预期值来源：边界小样核定：4 条对得上',
+    '- 应判错的例子：work\\02-坏输入\\坏样例.csv｜已拦截02：缺价格列',
+    '### AI 自检',
+    '- work\\02-清洗.txt 含 实测值02：4',
+    '- work\\02-坏输入\\结果.txt 含 已拦截02：缺价格列',
+    '## 确认记录',
+    '- 第 1 次确认（第 1 版）：2026-12-09｜就这样跑',
+    '## 结果',
+    '',
+  ].join('\n');
+  put(proj.dir, 'docs/tickets/02-清洗数据.md', pendingTicket);
+  execTool('flow', proj.dir, ['--refresh'], '通过');
+  const s2 = liveMeta(proj.dir).steps[1];
+  assert.equal(s2[2], 'pending', JSON.stringify(s2));
+  assert.match(s2[3], /读写待核/);
+  const scanDir = fresh('pending体检');
+  execTool('scan', scanDir, [proj.dir], '通过');
+  const scanSteps = JSON.parse(/<script type="application\/json" id="scan-data">([^\n]+)<\/script>/.exec(read(scanDir, 'docs/check/scan-map.html'))[1]);
+  assert.equal(scanSteps[1].state, 'yellow', JSON.stringify(scanSteps[1]));
+
+  // 3) 最小旧票省略 从哪拿 / 放到哪 (value == null) 不判 blocked
+  runAndAcceptStep(proj, rows[1], { omitIO: true });
+  execTool('flow', proj.dir, ['--refresh'], '通过');
+  assert.equal(liveMeta(proj.dir).steps[1][2], 'verified');
+});
+
+test('V22-03 二进制主产物安全处理：无参放行、有参明确中文拦截、并列文本摘要核验通过', windows, () => {
+  const xlsxBytes = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04, 0xff, 0xfe, 0x00, 0x01]), Buffer.from('binary xlsx')]);
+  const pdfBytes = Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.from([0xff, 0xfe, 0xfd, 0x00]), Buffer.from('binary pdf')]);
+
+  // 1) 无周期批次参数（names.size === 0）：单文件 .xlsx 与 .pdf 均通过
+  for (const [ext, bytes] of [['xlsx', xlsxBytes], ['pdf', pdfBytes]]) {
+    const out = `output\\01-周报.${ext}`;
+    const rows = [
+      ['1', 'AI照规矩', '输入 1', '认出输入：输出二进制成品。依据：例 1', out, '—'],
+      ['2', '你', out, '人工签收：查看成品。依据：例 2', '—', '核对成品｜文件可开｜不对退回第1步'],
+    ];
+    const proj = buildStepsProject('无参二进制-' + ext, rows, { draw: false });
+    put(proj.dir, out, bytes);
+    put(proj.dir, 'work\\01-坏输入\\坏样例.csv', '单位\n元\n');
+    put(proj.dir, 'work\\01-坏输入\\结果.txt', '已拦截：缺价格列\n');
+    put(proj.dir, 'scripts\\01_步骤.js', '// binary output\n');
+    const draftNoArg = [
+      '# 票 01：认出输入',
+      '## 这一步（照运行表第 1 行）',
+      '从哪拿：输入 1',
+      '做什么：' + rows[0][3],
+      '怎么做：写程序（scripts\\01_步骤.js）',
+      '放到哪：' + out,
+      '## 验收单（第 1 版）',
+      `- 用哪份样例：${proj.sample}`,
+      '- 应得结果：已生成',
+      '- 预期值来源：样例清点确认：生成交付文件',
+      '- 应判错的例子：work\\01-坏输入\\坏样例.csv｜已拦截：缺价格列',
+      '### AI 自检',
+      `- 有 ${out}`,
+      '- work\\01-坏输入\\结果.txt 含 已拦截：缺价格列',
+      '## 确认记录',
+      '',
+      '## 结果',
+      '',
+    ].join('\n');
+    put(proj.dir, 'docs/tickets/01-认出输入.md', draftNoArg);
+    execTool('ticket', proj.dir, ['01'], '通过');
+    put(proj.dir, 'docs/tickets/01-认出输入.md', draftNoArg.replace('## 确认记录\n', '## 确认记录\n- 第 1 次确认（第 1 版）：2026-12-09｜就这样跑\n'));
+    execTool('accept', proj.dir, ['01'], '通过');
+  }
+
+  // 2) 有周期批次参数（names.size > 0）且纯二进制：拦截并给出明确中文指引
+  const outXlsx = 'output\\01-周报.xlsx';
+  const paramRows = [
+    ['1', 'AI照规矩', '输入 1', '认出输入：输出周报。依据：例 1', outXlsx, '—'],
+    ['2', '你', outXlsx, '人工签收：核对。依据：例 2', '—', '核对｜对｜不对退回第1步'],
+  ];
+  const paramProj = buildStepsProject('有参二进制', paramRows, { draw: false, param: 'W45' });
+  put(paramProj.dir, outXlsx, xlsxBytes);
+  put(paramProj.dir, 'work\\01-坏输入\\坏样例.csv', '单位\n元\n');
+  put(paramProj.dir, 'work\\01-坏输入\\结果.txt', '已拦截：缺价格列\n');
+  put(paramProj.dir, 'scripts\\01_步骤.js', '// binary\n');
+  const paramTicket = [
+    '# 票 01：认出输入',
+    '## 这一步（照运行表第 1 行）',
+    '从哪拿：输入 1',
+    '做什么：' + paramRows[0][3],
+    '怎么做：写程序（scripts\\01_步骤.js）',
+    '放到哪：' + outXlsx,
+    '## 验收单（第 1 版）',
+    `- 用哪份样例：${paramProj.sample}`,
+    '- 应得结果：共 4 条',
+    '- 预期值来源：样例清点确认：4 条',
+    '- 应判错的例子：work\\01-坏输入\\坏样例.csv｜已拦截：缺价格列',
+    '### AI 自检',
+    `- 有 ${outXlsx}`,
+    '- work\\01-坏输入\\结果.txt 含 已拦截：缺价格列',
+    '## 确认记录',
+    '',
+    '## 结果',
+    '',
+  ].join('\n');
+  put(paramProj.dir, 'docs/tickets/01-认出输入.md', paramTicket);
+  execTool('ticket', paramProj.dir, ['01'], '通过');
+  put(paramProj.dir, 'docs/tickets/01-认出输入.md', paramTicket.replace('## 确认记录\n', '## 确认记录\n- 第 1 次确认（第 1 版）：2026-12-09｜就这样跑\n'));
+  const blocked = execTool('accept', paramProj.dir, ['01'], '不通过');
+  assert.match(blocked.body, /主产物为二进制文件，无法直接核对本批参数（报告周）；请将“放到哪”改为产物目录或并列一份文本\/HTML 核对摘要文件标明本批参数/, blocked.body);
+
+  // 3) 并列文本核对摘要 output\01-周报.xlsx、output\01-核对摘要.md：正常核对参数通过，错批仍拦截
+  const summaryRel = 'output\\01-核对摘要.md';
+  const bothOut = `${outXlsx}、${summaryRel}`;
+  put(paramProj.dir, 'docs/run-flow.md', read(paramProj.dir, 'docs/run-flow.md').replaceAll(outXlsx, bothOut));
+  const summaryDraft = paramTicket.replace(`放到哪：${outXlsx}`, `放到哪：${bothOut}`).replace(`- 有 ${outXlsx}`, `- 有 ${outXlsx}\n- ${summaryRel} 含 共 4 条`);
+  put(paramProj.dir, 'docs/tickets/01-认出输入.md', summaryDraft);
+  execTool('ticket', paramProj.dir, ['01'], '通过');
+  put(paramProj.dir, 'docs/tickets/01-认出输入.md', summaryDraft.replace('## 确认记录\n', '## 确认记录\n- 第 1 次确认（第 1 版）：2026-12-09｜就这样跑\n'));
+  put(paramProj.dir, summaryRel, '参数｜报告周：W45\n共 4 条\n');
+  execTool('accept', paramProj.dir, ['01'], '通过');
+  put(paramProj.dir, summaryRel, '参数｜报告周：W44\n共 4 条\n');
+  const wrongBatch = execTool('accept', paramProj.dir, ['01'], '不通过');
+  assert.match(wrongBatch.body, /报告周 应为 W45，实见 W44/, wrongBatch.body);
+});
+
+test('V22-04 RUN 口令放行干净确认/同意，严拦票前缀/反问/否定，括号补充条件给精准提示', windows, () => {
+  const rows = [
+    ['1', 'AI照规矩', '输入 1', '认出输入：识别。依据：例 1', 'work\\01-认出.txt', '—'],
+    ['2', '你', 'work\\01-认出.txt', '人工签收：核对。依据：例 2', '—', '看数字｜对｜不对退回第1步'],
+  ];
+  const proj = buildStepsProject('口令矩阵', rows, { draw: false });
+  put(proj.dir, 'work\\01-认出.txt', '共 4 条\n');
+  put(proj.dir, 'work\\01-坏输入\\结果.txt', '已拦截\n');
+  const draft = [
+    '# 票 01：认出输入',
+    '## 这一步（照运行表第 1 行）',
+    '从哪拿：输入 1',
+    '做什么：' + rows[0][3],
+    '放到哪：work\\01-认出.txt',
+    '## 验收单（第 1 版）',
+    '- 预期值来源：样例清点确认：共 4 条',
+    '### AI 自检',
+    '- work\\01-认出.txt 含 共 4 条',
+    '- work\\01-坏输入\\结果.txt 含 已拦截',
+    '## 确认记录',
+    '',
+    '## 结果',
+    '',
+  ].join('\n');
+  put(proj.dir, 'docs/tickets/01-认出输入.md', draft);
+  execTool('ticket', proj.dir, ['01'], '通过');
+
+  const checkQuote = (quote, want, pat) => {
+    put(proj.dir, 'docs/tickets/01-认出输入.md', draft.replace('## 确认记录\n', `## 确认记录\n- 第 1 次确认（第 1 版）：2026-12-09｜${quote}\n`));
+    const res = execTool('accept', proj.dir, ['01'], want);
+    if (pat) assert.match(res.body, pat, `${quote}\n${res.body}`);
+  };
+
+  for (const good of ['确认', '确认。', '好的，同意', '行，确认跑吧！', 'OK，同意', '就这样跑', '票 01，就这样跑', '票 01 验收单确认｜确认跑']) {
+    checkQuote(good, '通过');
+  }
+  for (const bad of ['票 01 验收单确认', '票 01 验收单确认。', '票 01 确认', '票 01，同意', '确认一下？', '先确认不跑', '确认，等我改完再跑', '不要同意', '就这样改', '开始吧', '通过', '继续']) {
+    checkQuote(bad, '不通过', /未获准运行|运行许可/);
+  }
+  const parenPrompt = /确认原话带有括号补充条件，请先把新条件写进验收单再重新确认开跑/;
+  for (const paren of ['就这样跑（第 3 列先别动）', '确认(跳过异常行)', '同意（仅处理前 10 行）', '票 01 验收单确认｜就这样跑（第 3 列先别动）']) {
+    checkQuote(paren, '不通过', parenPrompt);
+  }
+});
+
+test('V22-05 files 4/5 放行 scripts/*.py，快跑档依然仅认 .js', windows, () => {
+  const rows = [
+    ['1', 'AI照规矩', '输入 1', '认出输入：识别。依据：例 1', 'work\\01-认出.txt', '—'],
+    ['2', 'AI照规矩', 'work\\01-认出.txt', '落版交付：生成交付物。依据：例 2', 'output\\02-成品.txt', '—'],
+    ['3', '你', 'output\\02-成品.txt', '人工签收：查看。依据：例 3', '—', '看成品｜对｜不对退回第2步'],
+  ];
+  const proj = buildStepsProject('py脚本', rows, { draw: false });
+  put(proj.dir, 'work\\01-认出.txt', '共 4 条\n');
+  put(proj.dir, 'work\\01-坏输入\\结果.txt', '已拦截\n');
+  put(proj.dir, 'scripts\\01_认出输入.js', '// step 1\n');
+  put(proj.dir, 'scripts\\07_落版.py', '# python step\n');
+  put(proj.dir, 'scripts\\lib_解析.py', '# helper\n');
+  put(proj.dir, 'docs/tickets/01-认出输入.md', [
+    '# 票 01：认出输入',
+    '## 这一步（照运行表第 1 行）',
+    '怎么做：写程序（scripts\\01_认出输入.js）',
+    '## 验收单（第 1 版）',
+    '- 预期值来源：样例清点确认：4 条',
+    '### AI 自检',
+    '- work\\01-认出.txt 含 共 4 条',
+    '- work\\01-坏输入\\结果.txt 含 已拦截',
+    '## 确认记录',
+    '',
+  ].join('\n'));
+  execTool('files', proj.dir, ['4'], '通过');
+  put(proj.dir, 'docs/PROJECT_INDEX.md', '当前站：5 收尾交接\n搭建教练版本：v2.2.0\n## 下一步\n换对话时说：直接对项目 AI 说：接着做\n## 已确认\n');
+  execTool('files', proj.dir, ['5'], '通过');
+
+  // 快跑档使用 .py 必须继续拦
+  put(proj.dir, 'docs/PROJECT_INDEX.md', '当前站：4 一步一票\n搭建教练版本：v2.2.0\n## 已确认\n- 快跑批次：2026-12-09｜01@1、02@1｜按快跑档推进\n');
+  put(proj.dir, 'scripts\\01_认出输入.py', '# py\n');
+  put(proj.dir, 'docs/tickets/01-认出输入.md', [
+    '# 票 01：认出输入',
+    '## 这一步（照运行表第 1 行）',
+    '怎么做：写程序（scripts\\01_认出输入.py）',
+    '## 验收单（第 1 版）',
+    '- 预期值来源：样例清点确认：4 条',
+    '### AI 自检',
+    '- work\\01-认出.txt 含 共 4 条',
+    '- work\\01-坏输入\\结果.txt 含 已拦截',
+    '## 确认记录',
+    '- 第 1 次确认（第 1 版）：2026-12-09｜按快跑档推进',
+  ].join('\n'));
+  const fastPy = execTool('accept', proj.dir, ['01'], '不通过');
+  assert.match(fastPy.body, /独立脚本/);
+});
+
+test('V22-06 finish() stdout 防压缩失忆＋弹图锚点，不污染任何 .txt 与失败末三行锁', windows, () => {
+  const rows = [
+    ['1', 'AI照规矩', '输入 1', '认出输入：识别。依据：例 1', 'work\\01-认出.txt', '—'],
+    ['2', '你', 'work\\01-认出.txt', '人工签收：查看。依据：例 2', '—', '看数字｜对｜不对退回第1步'],
+  ];
+  const proj = buildStepsProject('锚点测试', rows, { draw: true });
+  const flowPass = execTool('flow', proj.dir, [], '通过');
+  assert.match(flowPass.stdout, /💡.*present_files.*run-flow\.html/);
+  assert.doesNotMatch(flowPass.body, /💡/);
+
+  const scanDest = fresh('锚点体检');
+  const scanPass = execTool('scan', scanDest, [proj.dir], '通过');
+  assert.match(scanPass.stdout, /💡.*present_files.*scan-map\.html/);
+  assert.doesNotMatch(scanPass.body, /💡/);
+  assert.ok(scanPass.body.trimEnd().split(/\r?\n/).length <= 120);
+  assert.match(scanPass.body, /^优先预览或双击本轮诊断活地图：/m);
+
+  // files / ticket / accept 通过态也打印锚点且不写进 txt
+  const filesPass = execTool('files', proj.dir, ['3'], '通过');
+  assert.match(filesPass.stdout, /💡.*📍.*👉/);
+  assert.doesNotMatch(filesPass.body, /💡/);
+
+  put(proj.dir, 'work\\01-认出.txt', '共 4 条\n');
+  put(proj.dir, 'work\\01-坏输入\\结果.txt', '已拦截\n');
+  const ticketDraft = [
+    '# 票 01：认出输入',
+    '## 这一步（照运行表第 1 行）',
+    '从哪拿：输入 1',
+    '做什么：' + rows[0][3],
+    '放到哪：work\\01-认出.txt',
+    '## 验收单（第 1 版）',
+    '- 预期值来源：样例清点确认：4 条',
+    '### AI 自检',
+    '- work\\01-认出.txt 含 共 4 条',
+    '- work\\01-坏输入\\结果.txt 含 已拦截',
+    '## 确认记录',
+    '',
+  ].join('\n');
+  put(proj.dir, 'docs/tickets/01-认出输入.md', ticketDraft);
+  const ticketPass = execTool('ticket', proj.dir, ['01'], '通过');
+  assert.match(ticketPass.stdout, /💡.*📍.*👉/);
+  assert.doesNotMatch(ticketPass.body, /💡/);
+
+  // accept 失败态末三行锁（无确认记录失败 + 有确认记录自检失败）+ accept.txt 末行锁 + 通过态
+  const accUnconfirmed = execTool('accept', proj.dir, ['01'], '不通过');
+  assert.match(accUnconfirmed.stdout, /💡/);
+  const accUnconfTail = accUnconfirmed.stdout.trimEnd().split(/\r?\n/).slice(-3);
+  assert.match(accUnconfTail[0], /^📍 当前进度：/);
+  assert.match(accUnconfTail[1], /^👉 你现在只需要回：/);
+  assert.equal(accUnconfTail[2], '未通过：禁止报修好/已通过');
+  assert.equal(accUnconfirmed.stdout.split('未通过：禁止报修好/已通过').length, 2);
+  assert.doesNotMatch(accUnconfirmed.body, /💡/);
+
+  put(proj.dir, 'docs/tickets/01-认出输入.md', ticketDraft.replace('## 确认记录\n', '## 确认记录\n- 第 1 次确认（第 1 版）：2026-12-09｜确认\n'));
+  put(proj.dir, 'work\\01-认出.txt', '内容不符\n');
+  const accFail = execTool('accept', proj.dir, ['01'], '不通过');
+  assert.match(accFail.stdout, /💡/);
+  const accTail = accFail.stdout.trimEnd().split(/\r?\n/).slice(-3);
+  assert.match(accTail[0], /^📍 当前进度：/);
+  assert.match(accTail[1], /^👉 你现在只需要回：/);
+  assert.equal(accTail[2], '未通过：禁止报修好/已通过');
+  assert.equal(accFail.stdout.split('未通过：禁止报修好/已通过').length, 2);
+  assert.equal(accFail.body.trimEnd().split(/\r?\n/).at(-1), '这只是 AI 自检，结论由你判');
+  assert.doesNotMatch(accFail.body, /💡/);
+
+  put(proj.dir, 'work\\01-认出.txt', '共 4 条\n');
+  const accPass = execTool('accept', proj.dir, ['01'], '通过');
+  assert.match(accPass.stdout, /💡.*📍.*👉/);
+  assert.equal(accPass.body.trimEnd().split(/\r?\n/).at(-1), '这只是 AI 自检，结论由你判');
+  assert.doesNotMatch(accPass.body, /💡/);
+
+  // scan 失败态末三行锁 + 锚点
+  const badTarget = fresh('失败体检目标');
+  put(badTarget, 'AGENTS.md', '读 C:\\别的项目\\原件.md\n');
+  const failScanDest = fresh('失败体检报告');
+  const scanFail = execTool('scan', failScanDest, [badTarget], '不通过');
+  assert.match(scanFail.stdout, /💡/);
+  const scanTail = scanFail.stdout.trimEnd().split(/\r?\n/).slice(-3);
+  assert.match(scanTail[0], /^📍 当前进度：项目体检/);
+  assert.match(scanTail[1], /^👉 你现在只需要回：/);
+  assert.equal(scanTail[2], '未通过：禁止报修好/已通过');
+  assert.doesNotMatch(scanFail.body, /💡/);
+});
+
+test('V22-07 Playwright 真浏览器实测新版活地图：后台保底角标、折叠指哪改哪小框、唯一 textarea 与 >=70% 场景面积', windows, async (t) => {
+  const browserPath = requirePlaywright(t);
+  if (!browserPath) return;
+  const rows = [
+    ['1', 'AI照规矩', '输入 1', '认出输入：读取当批报价表。依据：例 1', 'work\\01-认出.txt', '—'],
+    ['2', 'AI照规矩', 'work\\01-认出.txt', '清洗数据：剔除空行。依据：例 1', 'work\\02-清洗.txt', '—'],
+    ['3', 'AI照规矩', 'work\\02-清洗.txt', '算均价：计算平均价格。依据：例 2', 'output\\03-周报.txt', '—'],
+    ['4', '你', 'output\\03-周报.txt', '人工签收：查看交付。依据：例 3', '—', '核均价｜账实相符｜不对退回第3步'],
+  ];
+  const proj = buildStepsProject('活地图新版', rows, { draw: true });
+  execTool('flow', proj.dir, [], '通过');
+  runAndAcceptStep(proj, rows[0]);
+  runAndAcceptStep(proj, rows[1]);
+  execTool('flow', proj.dir, ['--refresh'], '通过');
+
+  const htmlPath = path.join(proj.dir, 'docs/run-flow.html');
+  const html = fs.readFileSync(htmlPath, 'utf8');
+  assert.doesNotMatch(html, /<details\b[^>]*\bopen\b|\.innerHTML\b/);
+
+  const { chromium } = await import(browserPath === '1' ? 'playwright' : pathToFileURL(browserPath).href);
+  const browser = await chromium.launch({ executablePath: chromium.executablePath(), headless: true });
+  t.after(() => browser.close());
+
+  for (const [width, height] of [[728, 900], [390, 844]]) for (const theme of ['light', 'dark']) {
+    await t.test(`${width}x${height}-${theme}`, async () => {
+      const granted = theme === 'light';
+      const context = await browser.newContext({ viewport: { width, height }, colorScheme: theme, offline: true, serviceWorkers: 'block' });
+      try {
+        await context.grantPermissions(granted ? ['clipboard-read', 'clipboard-write'] : []);
+        const page = await context.newPage();
+        page.setDefaultTimeout(5000);
+        const requests = [], errors = [];
+        page.on('request', (req) => requests.push(req.url()));
+        page.on('pageerror', (err) => errors.push(err.message));
+        page.on('console', (msg) => { if (msg.type() === 'error') errors.push(msg.text()); });
+        const url = pathToFileURL(htmlPath).href;
+        await page.goto(url);
+
+        const scene = page.locator('.scene:visible');
+        const rect = await scene.boundingBox();
+        const visibleArea = (Math.min(width, rect.x + rect.width) - Math.max(0, rect.x)) *
+          (Math.min(height, rect.y + rect.height) - Math.max(0, rect.y)) / (width * height);
+        assert.ok(visibleArea >= 0.70, `首屏场景面积 ${visibleArea}`);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth));
+        assert.equal(await page.locator('details[open]').count(), 0);
+
+        // 检查第 1、2 步有后台保底角标，第 3、4 步没有
+        for (const [stepNum, expectBg] of [[1, true], [2, true], [3, false], [4, false]]) {
+          await scene.locator(`[data-step="${stepNum}"]`).click();
+          const card = page.locator(`.card[data-card="${stepNum}"]:visible`);
+          assert.equal(await card.locator('.bg-badge').count(), expectBg ? 1 : 0);
+          assert.equal(await scene.locator(`[data-step="${stepNum}"] .bg-tag`).count(), expectBg ? 1 : 0);
+          assert.equal(await card.locator('textarea').count(), 1);
+          assert.equal(await card.locator('.edit-box').count(), 1);
+          assert.equal(await card.locator('.edit-box[open]').count(), 0);
+          assert.equal(await card.locator('.edit-box [data-copy]').count(), 0);
+        }
+
+        // 在第 3 步展开指哪改哪小框，分别测试留空和输入内容后复制
+        await scene.locator('[data-step="3"]').click();
+        const card3 = page.locator('.card[data-card="3"]:visible');
+        const oldCopies = await card3.locator('[data-copy]').evaluateAll((ns) => ns.map((n) => n.dataset.copy));
+        assert.deepEqual(oldCopies, ['请按运行表为第 3 步准备任务单，列出好坏样本让我确认。']);
+        await card3.locator('.edit-box summary').click();
+        assert.equal(await card3.locator('.edit-box').evaluate((el) => el.open), true);
+
+        const btn = card3.locator('[data-edit-copy="3"]');
+        await btn.click();
+        const expectEmpty = '我要改第 3 步「算均价」：<写明要怎么改>。请先用大白话和我对齐改动范围，再同步更新运行表、活地图和对应任务单。';
+        if (granted) {
+          await card3.getByText('已复制', { exact: true }).waitFor();
+          assert.equal((await page.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, '\n'), expectEmpty);
+        } else {
+          await card3.getByText('请按 Ctrl+C', { exact: true }).waitFor();
+          assert.equal(await card3.locator('textarea').evaluate((f) => f.value), expectEmpty);
+        }
+
+        await card3.locator('.edit-input').fill('删掉第 3 列');
+        await btn.click();
+        const expectFilled = '我要改第 3 步「算均价」：删掉第 3 列。请先用大白话和我对齐改动范围，再同步更新运行表、活地图和对应任务单。';
+        if (granted) {
+          await card3.getByText('已复制', { exact: true }).waitFor();
+          assert.equal((await page.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, '\n'), expectFilled);
+        } else {
+          await card3.getByText('请按 Ctrl+C', { exact: true }).waitFor();
+          assert.equal(await card3.locator('textarea').evaluate((f) => f.value), expectFilled);
+        }
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth));
+        assert.deepEqual(requests, [url]);
+        assert.deepEqual(errors, []);
+      } finally {
+        await context.close();
+      }
+    });
+  }
+});
+
+test('V22-08 双历史版本真包兼容：v2.0.0 与 v2.1.0 生成的活地图无损识别并升级到 v2.2.0', windows, () => {
+  const rows = [
+    ['1', 'AI照规矩', '输入 1', '认出输入：读取。依据：例 1', 'work\\01-认出.txt', '—'],
+    ['2', 'AI照规矩', 'work\\01-认出.txt', '清洗数据：清洗。依据：例 1', 'output\\02-结果.txt', '—'],
+    ['3', '你', 'output\\02-结果.txt', '人工签收：核对。依据：例 2', '—', '核对｜对｜不对退回第2步'],
+  ];
+  for (const [ver, zipRel] of [
+    ['v2.0.0', 'releases/v2.0.0/agent-coach-v2.0.0-20261120.zip'],
+    ['v2.1.0', 'releases/v2.1.0/agent-coach-v2.1.0-20261125.zip'],
+  ]) {
+    const zipPath = path.join(repo, zipRel);
+    assert.ok(fs.existsSync(zipPath), `缺少历史包 ${zipPath}`);
+    const oldSkill = fresh('旧包-' + ver);
+    unpack(zipPath, oldSkill);
+    const oldChecker = path.join(oldSkill, '工具/coach-check.mjs');
+
+    const proj = buildStepsProject('升级-' + ver, rows, { draw: true, version: ver });
+    execTool('flow', proj.dir, [], '通过', oldChecker);
+    const oldHtml = fs.readFileSync(path.join(proj.dir, 'docs/run-flow.html'), 'utf8');
+
+    // v2.2.0 必须识别为合法旧活地图（地图已过期），绝不报整页复算不一致 / 图源异常
+    const checkOld = execTool('flow', proj.dir, [], '不通过');
+    assert.match(checkOld.body, /地图已过期/, `${ver}\n${checkOld.body}`);
+    assert.doesNotMatch(checkOld.body, /图源异常|整页复算不一致/, `${ver}\n${checkOld.body}`);
+    assert.equal(read(proj.dir, 'docs/run-flow.html'), oldHtml);
+
+    // 显式刷新无损升级到 v2.2.0
+    const upgraded = execTool('flow', proj.dir, ['--refresh'], '通过');
+    assert.match(upgraded.body, /刷新项目活地图/, upgraded.body);
+    const newHtml = read(proj.dir, 'docs/run-flow.html');
+    assert.match(newHtml, /class="edit-box"/);
+    assert.match(newHtml, /后台保底·默认连跑/);
+    assert.match(execTool('flow', proj.dir, [], '通过').body, /项目活地图与现有文件一致/);
+
+    // 对历史旧页做 1 字节篡改（HTML 与脚本）均须报整页复算不一致
+    for (const tampered of [
+      oldHtml.replace('width=device-width', 'width=Device-width'),
+      oldHtml.replace('feedback.textContent', 'feedback.otherText'),
+    ]) {
+      assert.notEqual(tampered, oldHtml);
+      put(proj.dir, 'docs/run-flow.html', tampered);
+      const r = execTool('flow', proj.dir, ['--refresh'], '不通过');
+      assert.match(r.body, /整页复算不一致/, `${ver}\n${r.body}`);
+    }
+  }
+});
+
+test('V22-09 版号、纯 CRLF、行号锁、禁词安全、27 成员包校验及文档净增 <= 8%', windows, () => {
+  const cc = fs.readFileSync(checker, 'utf8');
+  assert.doesNotMatch(cc.replaceAll('\r\n', ''), /[\r\n]/, 'coach-check.mjs 含裸 LF 或裸 CR');
+  const forbidden = /child_process|spawnSync|USERPROFILE|homedir|nextAction|solutionKind|currentState|guideVersion|施工单|评审席|执笔席|\.innerHTML/;
+  assert.doesNotMatch(cc, forbidden);
+  assert.doesNotMatch(fs.readFileSync(renderer, 'utf8'), forbidden);
+
+  const agents = read(product, 'AGENTS.md').split('\n');
+  assert.equal(agents[0], '# Agent 搭建教练 v2.2.0 (2026-12-09)');
+  assert.ok(agents[6].includes('v2.2.0 (2026-12-09)'), agents[6]);
+  assert.ok(read(product, '做法/1-建项目.md').split('\n')[3].includes('v2.2.0 (2026-12-09)'));
+  const line19 = read(product, '做法/5-收尾交接.md').split('\n')[18];
+  assert.doesNotMatch(line19, /\r/);
+  assert.ok(line19.includes('docs\\run-flow.html') && line19.includes('docs\\check\\run-flow.txt'), line19);
+  assert.doesNotMatch(read(product, 'SKILL.md').split('---')[1], /^slug:|^version:/m);
+
+  // 文档总字符数净增 <= 8%（相对 releases/v2.1.0 原包基线）
+  const v210Dir = fresh('v210基线');
+  unpack(path.join(repo, 'releases/v2.1.0/agent-coach-v2.1.0-20261125.zip'), v210Dir);
+  const docFiles = [
+    'SKILL.md', 'AGENTS.md',
+    ...fs.readdirSync(path.join(product, '做法')).filter((f) => f.endsWith('.md')).map((f) => '做法/' + f),
+    ...fs.readdirSync(path.join(product, '模板')).filter((f) => f.endsWith('.md')).map((f) => '模板/' + f),
+    ...fs.readdirSync(path.join(product, '模板/docs')).filter((f) => f.endsWith('.md')).map((f) => '模板/docs/' + f),
+  ];
+  const sumLen = (base) => docFiles.reduce((acc, rel) => acc + fs.readFileSync(path.join(base, rel), 'utf8').length, 0);
+  const oldLen = sumLen(v210Dir), newLen = sumLen(product);
+  const growth = (newLen - oldLen) / oldLen;
+  assert.ok(growth <= 0.08, `规则文档净增 ${(growth * 100).toFixed(2)}% 超过 8% (${oldLen} -> ${newLen})`);
+
+  // 发布包校验：27 成员与 SHA256SUMS
+  const relDir = path.join(repo, 'releases/v2.2.0');
+  const zipName = 'agent-coach-v2.2.0-20261209.zip';
+  const zipFile = path.join(relDir, zipName);
+  assert.ok(fs.existsSync(zipFile), `缺少发布包 ${zipFile}`);
+  const sumText = fs.readFileSync(path.join(relDir, 'SHA256SUMS.txt'), 'utf8').trim();
+  assert.equal(sumText, `${sha(fs.readFileSync(zipFile))}  ${zipName}`);
+  const unpacked = fresh('v220校验');
+  unpack(zipFile, unpacked);
+  const members = fs.readdirSync(unpacked, { recursive: true })
+    .filter((r) => fs.statSync(path.join(unpacked, r)).isFile())
+    .map((r) => r.replaceAll('\\', '/')).sort();
+  assert.equal(members.length, 27, members.join(', '));
+});

@@ -10,8 +10,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'coach-rescue-'));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-const release = process.env.AGENT_COACH_TEST_RELEASE || path.join(repo, 'releases/v2.1.0');
-const zipName = 'agent-coach-v2.1.0-20261125.zip';
+const release = process.env.AGENT_COACH_TEST_RELEASE || path.join(repo, 'releases/v2.2.0');
+const zipName = 'agent-coach-v2.2.0-20261209.zip';
 const windows = { skip: process.platform !== 'win32' };
 function requireFixture(t, name) {
   const value=process.env[name];
@@ -534,16 +534,16 @@ test('T2 · 仅确认日期无效时，有真值来源和预检指纹的单票�
 });
 
 test('E · 三段式初始化、版本阈值与发布入口一致，两个 autocrlf 克隆各重建 27 个成员', windows, t => {
-  const title = '# Agent 搭建教练 v2.1.0 (2026-11-25)';
+  const title = '# Agent 搭建教练 v2.2.0 (2026-12-09)';
   assert.equal(read(skill, 'AGENTS.md').split(/\r?\n/)[0], title);
-  for (const [p,line] of [['AGENTS.md',7],['做法/1-建项目.md',4]]) assert.ok(read(skill,p).split(/\r?\n/)[line-1].includes('v2.1.0 (2026-11-25)'));
+  for (const [p,line] of [['AGENTS.md',7],['做法/1-建项目.md',4]]) assert.ok(read(skill,p).split(/\r?\n/)[line-1].includes('v2.2.0 (2026-12-09)'));
   const overview = read(skill, '讲解/五站总览.html');
-  for (const tag of ['title','h1']) assert.ok(overview.includes(`<${tag}>Agent 搭建教练 v2.1.0：五站总览</${tag}>`));
+  for (const tag of ['title','h1']) assert.ok(overview.includes(`<${tag}>Agent 搭建教练 v2.2.0：五站总览</${tag}>`));
   const checkBox = overview.split('<g id="check">')[1].split('</g>')[0];
   for (const word of ['项目建好了','任务单确认','拆解确认','流程就这样','就这样跑','按快跑档推进','票 N 通过','采用','停止','修复全部硬伤','按建议修好并接着做']) assert.ok(checkBox.includes(word), word);
   const dir = path.join(tmp, '新建');
   report(dir, 'init', undefined, '通过');
-  assert.match(read(dir, idx), /^搭建教练版本：v2\.1\.0$/m);
+  assert.match(read(dir, idx), /^搭建教练版本：v2\.2\.0$/m);
   const fake = path.join(tmp, '坏包');
   put(fake, '工具/coach-check.mjs', fs.readFileSync(checker));
   put(fake, 'AGENTS.md', '# Agent 搭建教练 v2.0 (2026-11-20)');
@@ -587,7 +587,7 @@ test('E · 三段式初始化、版本阈值与发布入口一致，两个 autoc
       assert.equal(execFileSync('git',['-C',clone,'rev-parse','HEAD'],{ encoding:'utf8' }).trim(), head);
       execFileSync('powershell.exe', ['-NoProfile','-NonInteractive','-File',path.join(clone,'工具/pack-release.ps1')],{ cwd:clone, env:psEnv });
       const extracted = path.join(clean, '解包-' + autocrlf);
-      unpack(path.join(clone,'releases/v2.1.0',zipName), extracted);
+      unpack(path.join(clone,'releases/v2.2.0',zipName), extracted);
       assert.deepEqual(files(extracted), names);
       for (const name of names) assert.ok(fs.readFileSync(path.join(installed,name)).equals(fs.readFileSync(path.join(extracted,name))), name);
       if (autocrlf === 'false') {
