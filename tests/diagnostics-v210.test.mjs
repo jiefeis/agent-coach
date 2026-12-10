@@ -313,7 +313,7 @@ test('A3-07 缺浏览器或真实夹具时测试入口按模式失败或明示�
   for (const variable of ['CI','AGENT_COACH_TEST_RELEASE','AGENT_COACH_DIAG_EVIDENCE','AGENT_COACH_TEST_PLAYWRIGHT',
     'AGENT_COACH_TEST_ARCHIFY_DOCS','AGENT_COACH_TEST_V121_ZIP']) delete env[variable];
   const diagnostics=path.join(repo,'tests/diagnostics-v210.test.mjs'), rescue=path.join(repo,'tests/rescue-v200.test.mjs');
-  const release=path.join(repo,'releases/v2.1.0'), evidence=fresh('仅设置证据门');
+  const release=path.join(repo,'releases/v2.2.0'), evidence=fresh('仅设置证据门');
   for (const [script,needle] of [[diagnostics,'T15 双页离线'],[rescue,'13.58.2 离线双主题']]) {
     for (const [key,value] of [['AGENT_COACH_TEST_RELEASE',release],['CI','true'],['AGENT_COACH_DIAG_EVIDENCE',evidence],['','']]) {
       await t.test(path.basename(script)+' '+(key||'本地'),()=>{
@@ -454,12 +454,12 @@ test('T01 正式件名、换行、说明和新项目创建版本',windows,async 
   await t.test('首行及创建版本有本版日期', () => {
     const dir=fresh('版本'), r=tool('init',dir);
     assert.equal(r.status,0,r.stderr);
-    assert.match(read(dir,index), /搭建教练版本：v2\.1\.0/);
-    assert.match(read(product,'AGENTS.md').split('\n')[0],/v2\.1\.0 \(2026-11-25\)/);
+    assert.match(read(dir,index), /搭建教练版本：v2\.2\.0/);
+    assert.match(read(product,'AGENTS.md').split('\n')[0],/v2\.2\.0 \(2026-12-09\)/);
   });
   await t.test('精确 27 件与 README 下载', () => {
     if (process.env.COACH_PRODUCT && process.env.COACH_PRODUCT !== repo) assert.deepEqual(files(product),approvedMembers);
-    assert.match(read(product,'README.md'),/releases\/v2\.1\.0\/agent-coach-v2\.1\.0-20261125\.zip/);
+    assert.match(read(product,'README.md'),/releases\/v2\.2\.0\/agent-coach-v2\.2\.0-20261209\.zip/);
   });
   await t.test('纯 CRLF 检查器及第 5 站第 19 行坏路径', () => {
     assert.doesNotMatch(read(product,'工具/coach-check.mjs').replaceAll('\r\n',''),/[\r\n]/);
@@ -1170,7 +1170,7 @@ test('T15 双页离线四档真实互动、复制和截图',windows,async t => {
 test('T16 点名入口和业务授权收窄，只有项目 AI 接回定制需求',windows,async t => {
   await t.test('首三条铁律在通用技能入口',() => {
     const skill=read(product,'SKILL.md');
-    assert.match(skill,/📍 当前进度：[^\n]+v2\.1\.0 \(2026-11-25\)/);
+    assert.match(skill,/📍 当前进度：[^\n]+v2\.2\.0 \(2026-12-09\)/);
     assert.match(skill,/目标表.*允许列.*适用批次.*单次或长期/);
     assert.match(skill,/长对话|定时跑批/);
     assert.doesNotMatch(skill.split('---')[1],/^slug:|^version:/m);

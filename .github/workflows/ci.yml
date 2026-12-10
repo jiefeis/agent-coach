@@ -63,4 +63,4 @@ jobs:
 
       - name: Run all suites against the committed package
         shell: pwsh
-        run: node --test --test-concurrency=1 tests/fast-accept.test.mjs tests/hybrid-v118.test.mjs tests/governance-v120.test.mjs tests/fingerprint-v121.test.mjs tests/rescue-v200.test.mjs tests/diagnostics-v210.test.mjs
+        run: node --test --test-concurrency=1 tests/fast-accept.test.mjs tests/hybrid-v118.test.mjs tests/governance-v120.test.mjs tests/fingerprint-v121.test.mjs tests/rescue-v200.test.mjs tests/diagnostics-v210.test.mjs tests/v220-live-map-and-ux.test.mjs

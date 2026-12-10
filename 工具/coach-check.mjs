@@ -49,7 +49,7 @@ const glob = (s, flags = '') => new RegExp('^' + s.replace(/[.+?^${}()|[\]\\]/g,
 const [cmd, arg, extra, ...more] = process.argv.slice(2);
 const out = [];
 const scanFacts = [];
-let PROJ = '', SRC = '', label = '—', bad = 0, canReport = false; // SRC：scan 的被体检文件夹
+let PROJ = '', SRC = '', label = '—', bad = 0, canReport = false, emittedHtml = ''; // SRC：scan 的被体检文件夹
 const ok = (m) => out.push('✓ ' + m);
 const no = (m) => { bad++; out.push('✗ ' + m); };
 const note = (m) => out.push('· ' + m);
@@ -117,6 +117,11 @@ function finish(verdict, saveFingerprint) {
   saveFingerprint?.();
   console.log(text.split('\n')[0]);
   console.log(`全文在 ${path.join(PROJ, 'docs', 'check', cmd + '.txt')}`);
+  if (verdict!=='没跑成' && (emittedHtml || ['files','ticket','accept','flow','scan'].includes(cmd))) {
+    console.log(emittedHtml
+      ? `💡 停下交学员核对时，优先用平台预览工具（如 present_files）直接弹出 ${emittedHtml}，正文仍附路径；回复保持首行📍路标与末行👉动作。`
+      : '💡 汇报保持首行📍路标与末行👉动作，用大白话交代结果、不刷命令哈希；若本次停下交学员核对，请先刷新并弹出活地图。');
+  }
   if (verdict!=='通过') reportFailure(verdict==='没跑成');
 }
 
@@ -234,8 +239,8 @@ function tally(dir, items) {
   const extras = [];
   const visit = (segs) => {
     for (const e of fs.readdirSync(path.join(dir, ...segs), { withFileTypes: true })) {
-      const s = [...segs, e.name], rel = s.join('\\') + (e.isDirectory() ? '\\' : '');
-      if (isJunkFile(e) || (s.length === 1 && PLATFORM.has(e.name.toLowerCase())) || s.join('\\').toLowerCase() === 'docs\\check') continue;
+      const s = [...segs, e.name], relKey = s.join('\\').toLowerCase(), rel = s.join('\\') + (e.isDirectory() ? '\\' : '');
+      if (isJunkFile(e) || (s.length === 1 && PLATFORM.has(e.name.toLowerCase())) || relKey === 'docs\\check' || (e.isDirectory() && relKey === 'scripts\\__pycache__')) continue;
       if (s.length === 1 && /^(codebuddy\.md|\.codebuddy)$/i.test(e.name)) { extras.push(`${rel}：${CODEBUDDY}`); continue; }
       // 清单项带 \ 的是文件夹；不带的是文件（"至少一份文件"的项可以是文件夹，数里面的文件）
       const hits = items.filter((it) => it.segs.length === s.length && it.segs.every((g, i) => g.test(s[i])) && (it.folder ? e.isDirectory() : it.mark === NOTES[0] || e.isFile()));
@@ -851,7 +856,7 @@ function mapInputs(plan, N, collect) {
       if (names.length) {
         const text = mapText(root, 'docs\\tickets\\' + names[0]);
         if (text === null) throw new Error('实际读取的上游单不在');
-        const doc = ticketDocument(text), how = uniqueField(indexedLines(doc,doc.step),'怎么做');
+        const doc = ticketDocument(text), how = uniqueField(indexedLines(doc,doc.step,true),'怎么做');
         for (const f of mapPathsIn(how ?? '').filter(p => /^scripts[\\/]/i.test(p))) collect(f);
       }
     }
@@ -862,13 +867,10 @@ const mapTicketNames = (plan,NN) => plan.tickets.filter(f => f.startsWith(NN + '
 function mapPermission(plan, { N, NN, doc, version, legacyRun, hasBad }) {
   const last = doc.confirms.at(-1) ?? '', match = CONFIRM.exec(last);
   if (!match || !version || match[2] !== version || !positive(match[1])) return { state: 'pending' };
-  const [date, ...words] = last.slice(match[0].length).trim().split(/\s*[｜|]\s*/);
-  const quote = quoteDigits(words.join('｜'));
+  const { date, quote, permit: single, finalOnly } = parseConfirmPermission(last, match, legacyRun);
   if (!isoDate(date) || /<[^<>]*>/.test(quote) || otherTicket(quote, N) || doc.confirms.some(l => !CONFIRM.test(l)))
     return { state: 'pending' };
-  const single = singlePermit(quote, legacyRun);
-  if (quote.includes('仅定稿·未获准运行') || (/票\s*\d+\s*验收单确认/.test(quote) && !single && quote !== '按快跑档推进'))
-    return { state: 'locked' };
+  if (finalOnly) return { state: 'locked' };
   const batches = plan.confirmed.map(([line]) => [line, FAST_BATCH.exec(line)]).filter(([,b]) => b?.[1] === date && b[2].split('、').includes(NN + '@' + version));
   const batch = quote === '按快跑档推进' && hasBad && batches.length === 1 && batches[0][1][2].split('、').every((key,i,scope) => {
     const n = Number(key.slice(0,2)), step = plan.steps[n - 1];
@@ -921,7 +923,7 @@ function mapEvidence(plan, data, permission, round, expected, sample) {
   const input = mapInputs(plan, N, add);
   if (!input.active.some(p => goodKey === p || goodKey.startsWith(p + '\\'))) throw new Error('正常样本不是本批实际取用的文件');
   for (const f of outputs) add(f, f.endsWith('\\'));
-  const how = uniqueField(indexedLines(doc, doc.step), '怎么做');
+  const how = uniqueField(indexedLines(doc, doc.step, true), '怎么做');
   if (how) for (const script of mapPathsIn(how)) add(script);
   if (permission.fast && (!how || !/^写程序（scripts\\\d{2}_[^\\]+\.js）$/.test(how) || !how.startsWith('写程序（scripts\\' + NN + '_')))
     throw new Error('快跑票的独立脚本缺证');
@@ -929,7 +931,19 @@ function mapEvidence(plan, data, permission, round, expected, sample) {
   const files = fsset.rows();
   if (files.find(f => f[0] === sampleFiles[0])[2] === files.find(f => f[0] === sampleFiles[2])[2])
     throw new Error('好坏样本是同一份内容');
-  const productText = mapText(root, product), stoppedText = mapText(root, stopped);
+  const binaryProductErr = () => new Error(`主产物 ${product} 为二进制文件，无法直接校验实测摘值；请在「放到哪」并列一份文本/HTML 核对摘要，并将「实跑取样」第 2 项指向该摘要文件`);
+  const nonUtf8ProductErr = () => new Error(`主产物 ${product} 不是 UTF-8 文本（常见于 Excel 另存的 GBK CSV），请另存为 UTF-8，或并列一份文本/HTML 核对摘要并将「实跑取样」第 2 项指向该摘要`);
+  if (BINARY_EXT.test(product)) throw binaryProductErr();
+  let productText;
+  try { productText = mapText(root, product); }
+  catch (e) {
+    if (e.message === `${product} 不是 UTF-8`) {
+      const head = mapRead(root, product, (fd, file) => readBytes(fd, Math.min(512, Number(file.st.size))));
+      throw head && (isBinaryHead(head) || head.includes(0)) ? binaryProductErr() : nonUtf8ProductErr();
+    }
+    throw e;
+  }
+  const stoppedText = mapText(root, stopped);
   if (!containsFullValue(productText, value) || !stoppedText?.includes(why)) throw new Error('实测摘值或拦截原因在实物中找不到');
   const actual = primaryBatch(root,outputs,sample,input.names);
   if (groups.baseline && actual.size>1) throw new Error('多个当批参数不能绑定同一固定基线');
@@ -1047,6 +1061,30 @@ function humanRecord(plan, N, scopes, rel, docs) {
       records.some(r => r.date === latest.date && r.decision !== latest.decision)) return { decision:'waiting' };
   return latest;
 }
+function checkTicketStep(root, doc, row, step, i, bindings, steps, ids) {
+  const titleNo = Number(doc.raw[0]?.match(/^# 票\s*(\d+)\s*[：:]/)?.[1]);
+  const headNo = doc.step?.label.match(/第\s*(\d+)\s*行/)?.[1];
+  const badTitle = titleNo !== i + 1;
+  const badHead = headNo !== undefined && Number(headNo) !== i + 1;
+  const ioProblems = [], ioPending = [], ioDiffKeys = [];
+  let whatDiff = false;
+  if (step) {
+    const fields = indexedLines(doc, doc.step, true);
+    const hasField = (key) => fields.some(([l]) => new RegExp('^-?\\s*' + key + '[：:]').test(l.trim()));
+    const what = uniqueField(fields, '做什么');
+    whatDiff = what !== null && !!row && what !== row[3];
+    for (const key of ['从哪拿', '放到哪']) {
+      if (!hasField(key)) continue;
+      const value = uniqueField(fields, key);
+      if (value == null) { ioProblems.push(`票面"${key}"缺有效值或重复`); continue; }
+      const { problems, pending, differ } = compareIO(root, step, key, value, bindings, steps, ids, i + 1);
+      ioProblems.push(...problems);
+      ioPending.push(...pending);
+      if (differ) ioDiffKeys.push(key);
+    }
+  }
+  return { badTitle, badHead, whatDiff, ioProblems, ioPending, ioDiffKeys };
+}
 function mapStep(plan, i, upstream, signing = false) {
   const { root, flow, steps } = plan, step = steps[i], N = step.n, NN = pad(i + 1);
   const names = mapTicketNames(plan,NN);
@@ -1075,16 +1113,12 @@ function mapStep(plan, i, upstream, signing = false) {
   expected = expectedSample(doc);
   for (const p of [expected?.[0], expected?.[2]]) if (p) mapEntry(root, p);
   if (!V || !doc.step || doc.self.length !== 1) return state('pending', '验收单待补齐');
-  const fields = indexedLines(doc, doc.step);
-  const row = flow[2][i], short = Number(doc.raw[0].match(/^# 票\s*(\d+)\s*[：:]/)?.[1]);
-  if (short !== i + 1 || (doc.step.label.match(/第\s*(\d+)\s*行/)?.[1] ?? N) !== N ||
-      uniqueField(fields,'做什么') !== row[3] || ['从哪拿','放到哪'].some(name => {
-        const value = uniqueField(fields,name);
-        if (value === undefined || value === null) return true;
-        const {problems,pending,differ} = compareIO(root,step,name,value,plan.bindings,steps,[...plan.inputs.keys()],i+1);
-        return problems.length || pending.length || differ;
-      }))
+  const row = flow[2][i];
+  const stepCheck = checkTicketStep(root, doc, row, step, i, plan.bindings, steps, [...plan.inputs.keys()]);
+  if (stepCheck.badTitle || stepCheck.badHead || stepCheck.ioProblems.length || stepCheck.ioDiffKeys.length)
     return state('blocked', '这张单和运行表对不上');
+  if (step.pendingIO.length || stepCheck.ioPending.length)
+    return state('pending', '读写待核');
   const errors = [];
   const groups = assertionGroups(doc, doc.self[0], issue => errors.push(issue)), hasBad = hasBadInput(groups, NN);
   const stampPath = `docs\\check\\ticket-${NN}-v${V}.sha256`;
@@ -1176,7 +1210,18 @@ const MAP_MARK = [
   'M-7-5h14v10H-7zM-4 1H4', 'M-6-1H6V8H-6zM-3-1v-3a3 3 0 0 1 6 0v3',
   'M-6 3v-3l3 1v-7q2-3 4 0v4q5-2 6 2v3l-4 5h-5z', 'M-7 0l4 4 10-10', 'M-7-4H7V4H-7zM-4 0H4',
 ];
-function mapScene(meta, narrow, focus) {
+function bgSafeSteps(steps) {
+  const set = new Set();
+  if (!steps.length || steps[0].short !== '认出输入' || steps[0].who !== 'AI照规矩' || steps[0].judge !== '—') return set;
+  set.add(0);
+  for (let i = 1; i < steps.length; i++) {
+    const s = steps[i];
+    if (s.who !== 'AI照规矩' || s.judge !== '—' || !/^(?:认出输入|清洗数据|预处理|校验输入|清洗(?:表|表格|原件|脏数据|格式|输入|字段)?)$/.test(s.short)) break;
+    set.add(i);
+  }
+  return set;
+}
+function mapScene(meta, narrow, focus, bgSafe = null) {
   const steps = stepsOf(meta.flow[2],null,true), prefix = narrow ? 'phone' : 'desk';
   const width = narrow ? 384 : 720, center = narrow ? 140 : 245, right = narrow ? 291 : 536;
   const short = steps.length <= 4;
@@ -1211,9 +1256,11 @@ function mapScene(meta, narrow, focus) {
     const badge = focus ? `<g transform="translate(${left+9} ${cy-23})"><circle class="seq" r="10"/><text class="num" y="4" text-anchor="middle">${N}</text></g>` : '';
     const sample = meta.steps[i][9], hasBad = sample || meta.steps[i][8]?.[2];
     const stop = focus && hasBad ? `<g class="sample-stop" transform="translate(${center+box+3} ${cy-13})"><rect width="52" height="23" rx="4"/><text x="26" y="16" text-anchor="middle">${sample ? '已拦停' : '应拦停'}</text></g>` : '';
+    const isBg = !!focus && !!bgSafe?.has(i);
+    const shortY = isBg ? cy - 3 : cy, roleY = isBg ? cy + 15 : cy + 21;
     nodes.push(`<g class="step ${state}${picked ? ' picked' : ''}" data-step="${N}" tabindex="0" role="button" aria-pressed="${picked}" aria-label="${esc('第 ' + N + ' 步 ' + s.short + '，' + MAP_ROLES[role] + '，' + why)}">
 <rect class="hit" x="${left}" y="${cy-34}" width="${span}" height="71" rx="15"/>${icon(['gear','forks','gate'][role], objectX, cy, narrow ? .77 : .95)}${badge}${focus ? `<text class="state-name" x="${center+box-23}" y="${cy-20}" text-anchor="end">${statusLabel}</text>` : ''}
-${label(shortMapLabel(s.short),printX,cy)}<text class="role" x="${printX}" y="${cy+21}" text-anchor="middle">${MAP_ROLES[role]}</text>
+${label(shortMapLabel(s.short),printX,shortY)}<text class="role" x="${printX}" y="${roleY}" text-anchor="middle">${MAP_ROLES[role]}</text>${isBg ? `<text class="bg-tag" x="${printX}" y="${cy+32}" text-anchor="middle">后台保底·默认连跑</text>` : ''}
 <g class="stamp" transform="translate(${center+box-8} ${cy-24})"><circle r="11"/><path d="${MAP_MARK[role === 2 && human && state === 'verified' ? 2 : status]}"/></g><title>${esc(role === 2 && state === 'verified' ? '你已核对' : statusLabel)}</title>${stop}</g>`);
     for (const [j,group] of [s.to.filter(x => /^work\\/i.test(x)),s.to.filter(x => /^output\\/i.test(x))].entries()) {
       if (!group.length) continue;
@@ -1338,12 +1385,12 @@ function mapCommands(step, who, count, stopped) {
       '请核对票 ' + N + ' 的运行许可和本批记录，告诉我下一步需要什么。']];
   }
 }
-function mapCard(meta, step, i, focus, stopped) {
+function mapCard(meta, step, i, focus, stopped, legacy = false, bgSafe = null) {
   const [N, rel, state, why, version, confirmation, round, params, planned, ran, human, first] = meta.steps[i];
   const [good, value, bad, limit, source] = planned ?? [];
   const [actualGood, product, actual, actualBad, intercepted, reason] = ran ?? [];
   const { who, from, what, to, judge, returns, unclear } = step;
-  const role = MAP_ROLES[WHO.indexOf(who)], manual = who === '你';
+  const role = MAP_ROLES[WHO.indexOf(who)], manual = who === '你', isBg = !legacy && !!bgSafe?.has(i);
   const name = f => path.win32.basename(f);
   const reads = [], inputs = from.map(f => {
     const input = meta.flow[1].find(row => inputId(row[0]) === inputId(f));
@@ -1366,7 +1413,7 @@ function mapCard(meta, step, i, focus, stopped) {
   const verdict = ran ? '程序已核 · ' + why.replace(/^程序已核，/,'') : why;
   const badSample = actualBad ?? bad, badRule = reason ?? limit;
   return `<section class="card" data-card="${N}" data-state="${state}" data-why="${esc(why)}" aria-label="第 ${N} 步拆解"${N === focus ? '' : ' hidden'}>
-<div class="station-head"><h2 tabindex="-1">第 ${N} 步 · ${esc(step.short)}</h2><span class="status ${state}">${esc(why)}</span></div>
+<div class="station-head"><h2 tabindex="-1">第 ${N} 步 · ${esc(step.short)}</h2><span class="status ${state}">${esc(why)}</span>${isBg ? '<span class="bg-badge" title="算错才点开查，平时不用逐个签字">后台保底·默认连跑</span>' : ''}</div>${isBg ? '<p class="bg-note">算错才点开查，平时不用逐个签字</p>' : ''}
 <div class="stages"><div class="stage"><h3>进门拿什么</h3><ul>${list(inputs.length ? inputs : ['本步没有上游文件'])}</ul>
 <p>${manual ? '对照实物，决定交付还是退回。' : who === 'AI看情况' ? '用它对照依据作判断。' : '用作本步程序的输入。'}</p></div>
 <div class="stage operation"><h3>站内怎么干</h3><strong class="role-tag">${role}</strong><p>${esc(action || step.short)}</p>
@@ -1389,9 +1436,9 @@ ${line('版本与批次',[version && '验收单第 ' + version + ' 版',confirma
   ...(params ?? []).map(([id,k,v]) => id + ' · ' + k + '=' + v)].filter(Boolean).join('\n') || '本步没有登记批次')}
 ${human ? line('你核对的结果',human.join('\n')) : ''}${line('出错先开这份',first)}</dl></details>
 <div class="actions"><h3>复制给 AI 的下一句话</h3><div>${mapCommands(meta.steps[i],who,meta.steps.length,stopped).map(([label,text]) => command(label,text)).join('')}</div>
-<p class="copy-status" role="status"></p><textarea readonly hidden aria-label="选中后复制给 AI 的原话"></textarea></div></section>`;
+<p class="copy-status" role="status"></p><textarea readonly hidden aria-label="选中后复制给 AI 的原话"></textarea></div>${legacy ? '' : `<details class="edit-box"><summary>我要改这一步</summary><div class="edit-body"><input type="text" class="edit-input" aria-label="写这一步要怎么改" placeholder="写这一步要怎么改，如：删掉第 3 列 / 改成我来拍板"><button type="button" data-edit-copy="${N}" data-step-short="${esc(step.short)}">复制修改这一步的指令</button></div></details>`}</section>`;
 }
-const MAP_STYLE = PRIOR_MAP_STYLE + `
+const PRIOR_V21_MAP_STYLE = PRIOR_MAP_STYLE + `
 @layer offline {
  :root{--foreground:#172d38;--muted-foreground:#47606e;--card:#fafcfd;--secondary:#e9eef1;--border:#728894;--primary:#17516e;--accent-surface:#e4eff5;--success:#176544;--warning:#805000;--destructive:#a72f31}
  @media(prefers-color-scheme:dark){:root{--foreground:#edf5f8;--muted-foreground:#c1d0d8;--card:#18262f;--secondary:#263843;--border:#7b929e;--primary:#94d4ed;--accent-surface:#243d4d;--success:#92dfb1;--warning:#ffd087;--destructive:#ffacac}}
@@ -1439,6 +1486,15 @@ summary{width:fit-content;cursor:pointer;font-weight:650;font-size:15px}.card de
 @media(max-width:600px){.mast{grid-template-columns:1fr;gap:3px;margin:8px 10px 2px}.mast nav{grid-column:1;grid-row:auto}.meter{margin-top:2px}
  .stages{grid-template-columns:minmax(0,1fr);gap:8px}.stage+.stage:before{display:none}.card{margin-inline:10px}.stage{padding:7px 0}.stage ul{margin:4px 0}}
 @media(prefers-reduced-motion:no-preference){.walking .wire.related:not(.return){stroke-dasharray:9 3;animation:trace .84s linear infinite}@keyframes trace{to{stroke-dashoffset:-24}}}
+`;
+const MAP_STYLE = PRIOR_V21_MAP_STYLE + `
+.scene text.bg-tag{font-size:10px;fill:var(--muted-foreground);font-weight:500}
+.bg-badge{display:inline-block;padding:1px 8px;border-radius:999px;background:var(--secondary);color:var(--muted-foreground);font-size:12px;border:1px solid var(--border)}
+.bg-note{margin:3px 0 0;font-size:13px;color:var(--muted-foreground)}
+.edit-box{margin-top:10px}.edit-body{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.edit-input{flex:1 1 220px;min-width:0;max-width:100%;padding:5px 9px;color:inherit;font:inherit;font-size:14px;border:1px solid var(--border);border-radius:7px;background:var(--card)}
+.edit-input:focus-visible{outline:3px solid var(--primary);outline-offset:2px}
+@media(max-width:520px){.scene text.bg-tag{font-size:9px}}
 `;
 const MAP_JS = `
 const main = document.querySelector('main'), cards = [...main.querySelectorAll('[data-card]')];
@@ -1527,6 +1583,11 @@ main.addEventListener('click',event => {
  else if (target.dataset.jump) { select(Number(target.dataset.jump)); cards[current-1].querySelector('h2').focus(); }
  else if (target.dataset.mode) showMode(target.dataset.mode);
  else if (target.dataset.copy) copy(target.dataset.copy);
+ else if (target.dataset.editCopy) {
+   const card = target.closest('.card') || cards[current-1], input = card.querySelector('.edit-input');
+   const detail = input && input.value.trim() ? input.value.trim() : '<写明要怎么改>';
+   copy('我要改第 ' + target.dataset.editCopy + ' 步「' + (target.dataset.stepShort || '') + '」：' + detail + '。请先用大白话和我对齐改动范围，再同步更新运行表、活地图和对应任务单。');
+ }
 });
 main.addEventListener('keydown',event => {
  const node = event.target.closest('[data-step]');
@@ -1548,8 +1609,8 @@ main.addEventListener('keydown',event => {
 for (const svg of main.querySelectorAll('.scene')) svg.classList.add('has-pick');
 select(focusStep);
 `;
-function renderLiveMap(meta, previous = false, script = previous ? PRIOR_MAP_JS : MAP_JS) {
-  const style = previous ? PRIOR_MAP_STYLE : MAP_STYLE;
+function renderLiveMap(meta, previous = false, script = previous ? PRIOR_MAP_JS : MAP_JS, legacy = false) {
+  const style = previous ? PRIOR_MAP_STYLE : legacy ? PRIOR_V21_MAP_STYLE : MAP_STYLE;
   const CSP = createHash('sha256').update(script).digest('base64');
   const stopped = meta.steps.some(s => s[3].includes('项目已停止'));
   const raw = islandJson(meta), count = meta.steps.length, verified = meta.steps.filter(s => s[2] === 'verified').length;
@@ -1563,14 +1624,15 @@ ${mapScene(meta,false)}
 ${mapScene(meta,true)}
 <div aria-live="polite">${meta.flow[2].map((r,i) => priorMapCard(meta,r,i)).join('\n')}</div></main>`;
   } else {
+    const steps = stepsOf(meta.flow[2],null,true), bgSafe = legacy ? null : bgSafeSteps(steps);
     const description = stopped ? '项目已停止，保留当时快照' : verified === count ? '全部已核' : '当前停在第 ' + focus + ' 步';
     body = `<main data-focus="${focus}" data-complete="${verified === count}"><header class="mast"><h1>${esc(meta.flow[0])}</h1>
 <p class="summary">共 ${count} 步 · 已核 ${verified} 步 · ${description}</p>
 <nav aria-label="查看项目步骤"><button type="button" data-prev>上一步</button><button type="button" data-next>下一步</button><button type="button" data-walk aria-pressed="false">按序走一遍</button></nav>
 <div class="meter" aria-hidden="true">${meta.steps.map(s => '<i class="' + s[2] + '"></i>').join('')}</div><p id="notice" role="status"></p></header>
-${mapScene(meta,false,focus)}
-${mapScene(meta,true,focus)}
-${stepsOf(meta.flow[2],null,true).map((s,i) => mapCard(meta,s,i,focus,stopped)).join('\n')}</main>`;
+${mapScene(meta,false,focus,bgSafe)}
+${mapScene(meta,true,focus,bgSafe)}
+${steps.map((s,i) => mapCard(meta,s,i,focus,stopped,legacy,bgSafe)).join('\n')}</main>`;
   }
   return `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1609,7 +1671,7 @@ function upgradeProjectMap(root, old, source, lines, fl, draw, generated) {
   if (!liveShape(meta)) { no('项目活地图取数未核，保留原件'); return; }
   const page=Buffer.from(renderLiveMap(meta));
   if (page.length>MAX_HTML || Buffer.byteLength(islandJson(meta))>1024*1024) { no('项目活地图超过大小上限'); return; }
-  if (old.kind==='live' && old.bytes.equals(page)) { ok('项目活地图已是当前版，原件保留'); return; }
+  if (old.kind==='live' && old.bytes.equals(page)) { ok('项目活地图已是当前版，原件保留'); emittedHtml = path.join(root, RUN_HTML); return; }
   const table=mapEntry(root,RUN_MD), graph=mapEntry(root,SELF), expected=lines.join('\n');
   const inputsUnchanged=()=> !pendingDelivery()
     && unchangedEntry(table.st,mapEntry(root,RUN_MD).st)
@@ -1621,7 +1683,12 @@ function upgradeProjectMap(root, old, source, lines, fl, draw, generated) {
   const current=readProjectMap(root);
   if (current.kind!=='live' || !current.bytes.equals(page)) { no('已提交的新图未能读回复算，请用备份复核'); return; }
   ok('已升级项目活地图并复算，原图备份 '+backup);
+  emittedHtml = path.join(root, RUN_HTML);
 }
+const LEGACY_MAP_SCRIPTS = new Set([
+  '4c2e1cc5384f71db896362c2a55d9816ba2e0abeb34660fc61e70a6e2a4615d8', // v2.0.0
+  '0bff9f5ac952f9d32cc086b61c9d3a7c6c7516fb1812b7c4113413c1ee2e3ed3', // v2.1.0
+]);
 
 function readProjectMap(root) {
   try {
@@ -1639,13 +1706,12 @@ function readProjectMap(root) {
         if (sums.length !== 1 || head < 0 || sums[0].index < head + 6 || sums[0].index >= html.indexOf('</head>',head) ||
             sums[0][0] !== mapShaTag(raw)) throw new Error('活地图数据岛与页头校验不一致');
         const meta = JSON.parse(raw);
-        const matches=(previous,script)=>Buffer.from(renderLiveMap(meta,previous,script)).equals(bytes);
+        const matches=(previous,script,legacy=false)=>Buffer.from(renderLiveMap(meta,previous,script,legacy)).equals(bytes);
         if (!liveShape(meta)) throw new Error('活地图整页复算不一致');
         if (!matches(false) && !matches(true)) {
-          // 公开 v2.0.0 和修复前候选使用相同脚本；正文、按钮、CSP 和数据仍须逐字重算。
+          // 公开 v2.0.0 和 v2.1.0 旧页使用各自脚本；正文、按钮、CSP 和数据仍须逐字重算。
           const script=html.slice(html.lastIndexOf('<script>')+8,html.lastIndexOf('</script>'));
-          if (digest(script)!=='4c2e1cc5384f71db896362c2a55d9816ba2e0abeb34660fc61e70a6e2a4615d8' ||
-              !matches(false,script)) throw new Error('活地图整页复算不一致');
+          if (!LEGACY_MAP_SCRIPTS.has(digest(script)) || !matches(false,script,true)) throw new Error('活地图整页复算不一致');
         }
         return { kind:'live', meta, bytes, st:file.st };
       }
@@ -1691,10 +1757,17 @@ function verifyProjectMap(root, old, lines, fl, refresh, draw) {
     const page = Buffer.from(renderLiveMap(meta));
     if (page.length > MAX_HTML || Buffer.byteLength(islandJson(meta)) > 1024 * 1024) { no('项目活地图超过大小上限'); return; }
     const change = old.kind === 'live' ? mapDifference(old.meta,meta) : '';
-    if (old.kind === 'live' && !change && page.equals(old.bytes)) ok('项目活地图与现有文件一致');
-    else if (cmd === 'flow' && (old.kind === 'missing' || refresh)) {
+    if (old.kind === 'live' && !change && page.equals(old.bytes)) {
+      ok('项目活地图与现有文件一致');
+      if (cmd === 'flow') {
+        emittedHtml = path.join(root, RUN_HTML);
+        if (meta.steps.some(s => s[2] === 'blocked')) note('图内有红灯卡点，请先查明对应步骤');
+      }
+    } else if (cmd === 'flow' && (old.kind === 'missing' || refresh)) {
       mapPublish(root,old,page);
       ok((old.kind === 'missing' ? '写好' : '刷新') + '项目活地图 ' + RUN_HTML);
+      emittedHtml = path.join(root, RUN_HTML);
+      if (meta.steps.some(s => s[2] === 'blocked')) note('图内有红灯卡点，请先查明对应步骤');
     } else if (old.kind === 'live') no('地图已过期，请让 AI 按现有文件刷新：' + (change || '活地图版式已升级'));
   } catch (e) {
     if (e instanceof Stop) throw e;
@@ -2106,8 +2179,8 @@ function checkFastBatch({ N, rows, doc, indexText }, version, date) {
       return no(`快跑在票 ${id} 前截断：前序票缺本批次运行授权或仅定稿`);
     }
   }
-  const how = below(doc, doc.step).filter(l => l.startsWith('怎么做：'));
-  const script = how.length === 1 && /^怎么做：写程序（(scripts\\\d{2}_[^\\/:*?"<>|]+\.js)）\s*$/.exec(how[0]);
+  const how = uniqueField(indexedLines(doc, doc.step, true), '怎么做');
+  const script = how && /^写程序（(scripts\\\d{2}_[^\\/:*?"<>|]+\.js)）\s*$/.exec(how);
   if (!script || !script[1].startsWith('scripts\\' + pad(N) + '_')) return no('快跑票的“怎么做”须只列本票的独立脚本：写程序（scripts\\NN_短名.js）');
   const abs = path.join(PROJ, script[1]);
   if (!inside(PROJ, real(abs)) || !fs.lstatSync(abs, { throwIfNoEntry: false })?.isFile()) no('快跑票的独立脚本缺失或不是项目内普通文件');
@@ -3199,10 +3272,12 @@ function ticketContract() {
   const { N, NN, doc } = data;
   const lines = flowLines(), rows = table(lines, '运行表', FLOW_HEAD);
   const row = rows?.find(r => r[0] === String(N));
-  if (!row || !['AI照规矩', 'AI看情况'].includes(row[1])) no(`运行表第 ${N} 步缺失或为人工步骤，不应出票`);
-  if (Number(doc.raw[0]?.match(/^# 票\s*(\d+)\s*[：:]/)?.[1]) !== N) no('票标题步号须与运行表和文件名一致');
-  const stepNumber = doc.step?.label.match(/第\s*(\d+)\s*行/)?.[1];
-  if (!doc.step || (stepNumber && Number(stepNumber) !== N)) no('缺少对应运行表步号的“## 这一步”');
+  const rowOk = !!row && rows[N - 1] === row && rows.filter(r => r[0] === String(N)).length === 1 && ['AI照规矩', 'AI看情况'].includes(row[1]);
+  if (!rowOk) no(`运行表第 ${N} 步缺失、步号未顺序连编或为人工步骤，不应出票`);
+  const batchInputs = rowOk && doc.step ? ticketBatchInputs({ N, lines, rows, doc }) : null;
+  const stepCheck = checkTicketStep(PROJ, doc, row, batchInputs?.steps[N - 1], N - 1, batchInputs?.bindings, batchInputs?.steps, batchInputs?.ids);
+  if (stepCheck.badTitle) no('票标题步号须与运行表和文件名一致');
+  if (!doc.step || stepCheck.badHead) no('缺少对应运行表步号的“## 这一步”');
   const indexText = readProjectIndex();
   const history = projectVersions(indexText?.replace(/^\uFEFF/, '') ?? '');
   if (history.upgradeBroken) no('docs\\PROJECT_INDEX.md 的"最近体检升级："格式或日期无效');
@@ -3214,7 +3289,12 @@ function ticketContract() {
   const groups = assertionGroups(doc, doc.self[0]);
   const hasBad = hasBadInput(groups, NN);
   if (N === 1 && !hasBad) no('票 01 缺少坏输入结果的内容断言');
-  return { ...data, ...facts, indexText, history, lines, rows, row, groups, hasBad };
+  if (batchInputs) {
+    stepCheck.ioProblems.forEach(no);
+    stepCheck.ioDiffKeys.forEach(k => no('票面"' + k + '"与运行表不同'));
+    if (stepCheck.whatDiff) note(`票面"做什么"与运行表第 ${N} 步措辞不同，不影响核验`);
+  }
+  return { ...data, ...facts, indexText, history, lines, rows, row, groups, hasBad, batchInputs, stepCheck };
 }
 
 // 旧签只复算 v1.21 选中的一个物理标题与一个边界。
@@ -3326,15 +3406,35 @@ function ticket() {
 }
 
 const DENY = /不|别|勿|没|暂|等|如果|假如|要是|仅定稿|再说/u;
-const RUN = /^(?:(?:好的?|可以|行|嗯|OK)[，,、]?\s*)?(?:就这样跑|先这样跑|按这个跑|照这个跑|就按这个跑|开始跑|跑吧|可以跑了?)(?:吧)?$/iu;
+const RUN_PREFIX = '(?:(?:好的?|可以|行|嗯|OK)[，,、]?\\s*)?';
+const RUN_EXPLICIT = new RegExp('^' + RUN_PREFIX + '(?:就这样跑|先这样跑|按这个跑|照这个跑|就按这个跑|开始跑|跑吧|可以跑了?|确认跑)(?:吧)?$', 'iu');
+const RUN_BARE = new RegExp('^' + RUN_PREFIX + '(?:确认|同意)(?:吧)?$', 'iu');
 const LEGACY = /^([^（(]{1,20}?)[（(]意同(?:口令)?[“"「']?就这样跑[”"」']?[^）)]*[）)]$/u;
 const quoteDigits = s => s.replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0));
 const otherTicket = (quote, N) => [...quote.matchAll(/票\s*(\d+)/g)].some(m => Number(m[1]) !== N);
+function stripTicketPrefix(quote) {
+  const trimmed = quote.trim().replace(/[。.!！～~\s]+$/u, '');
+  const hasPrefix = /^票\s*\d+/u.test(trimmed);
+  const body = trimmed.replace(/^票\s*\d+\s*(?:验收单确认)?\s*[，,：:｜|]?\s*/u, '');
+  return { trimmed, hasPrefix, body };
+}
 function singlePermit(quote, legacyRun) {
-  const body = quote.trim().replace(/[。.!！～~\s]+$/u, '').replace(/^票\s*\d+\s*(?:验收单确认)?\s*[，,：:｜|]?\s*/u, '');
+  const { hasPrefix, body } = stripTicketPrefix(quote);
   const old = LEGACY.exec(body);
   if (DENY.test(old ? old[1] : body)) return '';
-  return RUN.test(body) ? '单票' : old && legacyRun ? '旧版括注' : '';
+  if (old) return legacyRun ? '旧版括注' : '';
+  if (/[（()）]/.test(body)) return '';
+  if (RUN_EXPLICIT.test(body)) return '单票';
+  return !hasPrefix && RUN_BARE.test(body) ? '单票' : '';
+}
+function parseConfirmPermission(last, match, legacyRun) {
+  const [date = '', ...words] = last.slice(match[0].length).trim().split(/\s*[｜|]\s*/);
+  const quote = quoteDigits(words.join('｜'));
+  const { body } = stripTicketPrefix(quote);
+  const hasParenCond = !LEGACY.test(body) && /[（()）]/.test(body);
+  const permit = singlePermit(quote, legacyRun);
+  const finalOnly = quote.includes('仅定稿·未获准运行') || (!hasParenCond && /票\s*\d+\s*验收单确认/.test(quote) && !permit && !quote.includes('按快跑档推进'));
+  return { date, quote, hasParenCond, permit, finalOnly };
 }
 function verifyRunPermission(data) {
   const { N, NN, doc, version, hasBad } = data;
@@ -3346,18 +3446,18 @@ function verifyRunPermission(data) {
   const [, k, cv] = match;
   label = `票 ${NN}｜第 ${k} 次确认（第 ${cv ?? '?'} 版）`;
   if (!cv || cv !== version) no('最后确认的验收单版号与最新版不符');
-  const [date = '', ...words] = last.slice(match[0].length).trim().split(/\s*[｜|]\s*/);
-  const quote = quoteDigits(words.join('｜'));
+  const { date, quote, hasParenCond, permit, finalOnly } = parseConfirmPermission(last, match, data.legacyRun);
   if (!isoDate(date) || /<[^<>]*>/.test(quote)) no('确认记录须写日期和真实原话');
   if (otherTicket(quote, N)) return no('最后一条确认记录点名了其它票号，不能代认本票');
-  const permit = singlePermit(quote, data.legacyRun);
-  if (quote.includes('仅定稿·未获准运行') || (/票\s*\d+\s*验收单确认/.test(quote) && !permit && !quote.includes('按快跑档推进')))
+  if (finalOnly)
     return no(`票 ${NN} 当前仅为验收单定稿（未获准运行），须获运行授权并实跑后再验收`);
   if (quote === '按快跑档推进') {
     checkFastBatch(data, cv, date.trim());
     if (!hasBad) no('快跑缺少本票当期坏输入结果的内容断言');
   } else if (permit === '旧版括注') note('旧版确认记录（括注写法），按历史已过票兼容');
-  else if (!permit) no('当前验收单没有明确的单票运行许可或合法快跑许可');
+  else if (!permit) no(hasParenCond
+    ? '确认原话带有括号补充条件，请先把新条件写进验收单再重新确认开跑'
+    : '当前验收单没有明确的单票运行许可或合法快跑许可');
 }
 
 // A bounded head tokenizer reads metadata as data. Raw text and template bodies cannot declare it.
@@ -3666,34 +3766,58 @@ function batchPairs(line, names, marker = false) {
   return pairs;
 }
 
+const BINARY_EXT = /\.(?:xlsx?|xlsm|pptx?|docx?|pdf|png|jpe?g|gif|webp|zip)$/i;
+const isBinaryHead = (b) => (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) || (b.length >= 4 && (
+  (b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04) ||
+  (b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) ||
+  (b[0] === 0xd0 && b[1] === 0xcf && b[2] === 0x11 && b[3] === 0xe0) ||
+  (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47)));
+
 function primaryBatch(root, outputs, sample, names, allowMissing = false) {
-  let main = outputs[0];
-  if (main?.endsWith('\\')) {
-    const file=sampleShape(sample) && sample[1];
-    main=file && mapPathKey(file).startsWith(mapPathKey(main)+'\\') ? file : null;
-  }
-  const result = main && mapRead(root, main, (fd,file) => {
-    const buffer=Buffer.alloc(Math.min(MAX_TEXT+1,Number(file.st.size)));
-    const read=fs.readSync(fd,buffer,0,buffer.length,0), over=read>MAX_TEXT;
-    let prefix;
-    try { prefix=new TextDecoder('utf-8',{fatal:true}).decode(buffer.subarray(0,Math.min(read,MAX_TEXT)),{stream:over}); }
-    catch (error) { if (allowMissing && !/\.html?$/i.test(main)) return new Map(); throw error; }
-    const firstLine=prefix.split(/\r?\n/,1)[0];
-    const old=(!over || prefix.includes('\n')) ? batchPairs(firstLine,names) : new Map();
-    if (!/\.html?$/i.test(main)) return old;
-    const {matches,ended}=headMeta(prefix,'coach-batch');
-    if (over && !ended) throw new Error('主产物 head 扫描超过 256 KiB，批次未核');
-    if (!matches.length) return old;
-    if (matches.length!==1 || !matches[0].valid) throw new Error('主产物批次 meta 重复或残缺');
-    const tagged=batchPairs(matches[0].value,names,true);
-    if (old.size && (old.size!==tagged.size || [...old].some(([key,value])=>tagged.get(key)!==value)))
-      throw new Error('主产物首行和 HTML 批次冲突');
-    return tagged;
+  const candidates = outputs.map((out) => {
+    if (!out?.endsWith('\\')) return out;
+    const file = sampleShape(sample) && sample[1];
+    return file && mapPathKey(file).startsWith(mapPathKey(out) + '\\') ? file : null;
   });
-  const actual=result || new Map();
-  for (const [name,expected] of actual.size || !allowMissing ? names : []) {
-    if (!expected || !actual.has(name)) throw new Error('主产物缺已确认的本批参数：'+name);
-    if (actual.get(name)!==expected) throw new Error('主产物不是本批参数：'+name+' 应为 '+expected+'，实见 '+actual.get(name));
+  let result = null, sawBinary = false, sawNonUtf8 = false;
+  for (const main of candidates) {
+    const got = main && mapRead(root, main, (fd, file) => {
+      const buffer = Buffer.alloc(Math.min(MAX_TEXT + 1, Number(file.st.size)));
+      const read = fs.readSync(fd, buffer, 0, buffer.length, 0), over = read > MAX_TEXT;
+      if (BINARY_EXT.test(main) || isBinaryHead(buffer.subarray(0, read))) return { binary: true };
+      let prefix;
+      try { prefix = new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, Math.min(read, MAX_TEXT)), { stream: over }); }
+      catch (error) {
+        if (/\.html?$/i.test(main)) throw error;
+        return buffer.subarray(0, Math.min(read, 512)).includes(0) ? { binary: true } : { nonUtf8: true };
+      }
+      const firstLine = prefix.split(/\r?\n/, 1)[0];
+      const old = (!over || prefix.includes('\n')) ? batchPairs(firstLine, names) : new Map();
+      if (!/\.html?$/i.test(main)) return { map: old };
+      const { matches, ended } = headMeta(prefix, 'coach-batch');
+      if (over && !ended) throw new Error('主产物 head 扫描超过 256 KiB，批次未核');
+      if (!matches.length) return { map: old };
+      if (matches.length !== 1 || !matches[0].valid) throw new Error('主产物批次 meta 重复或残缺');
+      const tagged = batchPairs(matches[0].value, names, true);
+      if (old.size && (old.size !== tagged.size || [...old].some(([key, value]) => tagged.get(key) !== value)))
+        throw new Error('主产物首行和 HTML 批次冲突');
+      return { map: tagged };
+    });
+    if (!got) continue;
+    if (got.binary) { sawBinary = true; continue; }
+    if (got.nonUtf8) { sawNonUtf8 = true; continue; }
+    result = got.map;
+    break;
+  }
+  if (!result && (sawBinary || sawNonUtf8)) {
+    if (!names.size || allowMissing) return new Map();
+    if (!sawBinary) throw new Error('主产物不是 UTF-8 文本（常见于 Excel 另存的 GBK CSV），无法直接核对本批参数（' + [...names.keys()].join('、') + '）；请另存为 UTF-8，或在“放到哪”并列一份文本/HTML 核对摘要标明本批参数（若“放到哪”是目录，请在“实跑取样”第 2 项指向该摘要文件）');
+    throw new Error('主产物为二进制文件，无法直接核对本批参数（' + [...names.keys()].join('、') + '）；请在“放到哪”并列一份文本/HTML 核对摘要标明本批参数（若“放到哪”是目录，请在“实跑取样”第 2 项指向该摘要文件）');
+  }
+  const actual = result || new Map();
+  for (const [name, expected] of actual.size || !allowMissing ? names : []) {
+    if (!expected || !actual.has(name)) throw new Error('主产物缺已确认的本批参数：' + name);
+    if (actual.get(name) !== expected) throw new Error('主产物不是本批参数：' + name + ' 应为 ' + expected + '，实见 ' + actual.get(name));
   }
   return actual;
 }
@@ -3723,20 +3847,13 @@ function accept() {
   const data = ticketContract();
   if (!data) return;
   verifyRunPermission(data);
-  if (bad || !data.row) return;
+  if (bad || !data.row || !data.batchInputs) return;
   checkTicketFingerprint(data);
   const { fixed, current, baseline } = data.groups;
-  const {bindings,names,steps,ids}=ticketBatchInputs(data);
-  const step=steps[data.N-1], fields=indexedLines(data.doc,data.doc.step);
+  const { bindings, names, steps } = data.batchInputs;
+  const step = steps[data.N - 1];
   step.pendingIO.forEach(m=>no('运行表读写待核：'+m));
-  for (const key of ['从哪拿','放到哪']) {
-    const value=uniqueField(fields,key);
-    if (value == null) continue; // 旧票只写了做法时沿用旧验收。
-    const {problems,pending,differ}=compareIO(PROJ,step,key,value,bindings,steps,ids,data.N);
-    problems.forEach(no);
-    pending.forEach(m=>no('票面读写待核：'+m));
-    if (differ) no('票面"'+key+'"与运行表不同');
-  }
+  data.stepCheck?.ioPending.forEach(m=>no('票面读写待核：'+m));
   let outputs, param='';
   try {
     outputs=step.to.map(rel=>physicalIO(rel,bindings));
@@ -4868,8 +4985,9 @@ function content(t, kind, tickets, lines, hasFlow) {
       }
       const fields=indexedLines(doc,doc.step,true), i=rows.indexOf(row);
       for (const [name,col] of [['从哪拿',2],['做什么',3],['放到哪',4]]) {
-        const hits=fields.filter(([l])=>new RegExp('^'+name+'[：:]').test(l.trim()));
-        const actual=hits[0]?.[0].trim().slice(name.length+1).trim() ?? '', where=f.rel+(hits.length?' 第 '+hits[0][1]+' 行':' 的"## 这一步"');
+        const fieldRe=new RegExp('^(?:-\\s*)?'+name+'[：:]\\s*(.*)$');
+        const hits=fields.filter(([l])=>fieldRe.test(l.trim()));
+        const actual=hits[0]?(fieldRe.exec(hits[0][0].trim())?.[1].trim() ?? ''):'', where=f.rel+(hits.length?' 第 '+hits[0][1]+' 行':' 的"## 这一步"');
         const prefix='票 '+pad(N)+'"'+name+'"';
         const context='（'+where+'）';
         const values='票值「'+actual+'」（'+where+'）；运行表值「'+row[col]+'」（'+RUN_MD+' 运行表第 '+N+' 步）';
@@ -5697,8 +5815,11 @@ function scan() {
   }
   scanPayload={snapshot:frozen,map:page};
   if(frozen) out.push('本轮快照 SHA-256：'+digest(frozen),'快照明细：'+SNAPSHOT+'（平台记忆只看可见元数据差异）');
-  if(page) out.push('外置诊断图 SHA-256：'+digest(page),'双击本轮诊断活地图：'+path.join(PROJ,SCAN_MAP),
-    '旧项目内原图未改。如要换图，先确认「只升级项目内活地图，先备份原图」。');
+  if(page) {
+    emittedHtml = path.join(PROJ, SCAN_MAP);
+    out.push('外置诊断图 SHA-256：'+digest(page),'优先预览或双击本轮诊断活地图：'+path.join(PROJ,SCAN_MAP),
+      '旧项目内原图未改。如要换图，先确认「只升级项目内活地图，先备份原图」。');
+  }
   fit(skipped);
   out.push('## 没看的', ...skipped.slice(0, 20).map((m) => '· ' + m), ...(skipped.length > 20 ? [`· 另有 ${skipped.length - 20} 条没列`] : []));
 }
